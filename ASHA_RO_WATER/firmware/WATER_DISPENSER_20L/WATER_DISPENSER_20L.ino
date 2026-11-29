@@ -107,6 +107,30 @@ float tankWaterRemaining    = 1000.0;
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 
+
+// =================================================================
+// ⚡ DUAL-CORE INTER-CORE THREAD SAFETY & STATUS
+// Core 0: Dedicated Background WiFi, Telemetry, Cloud Polling & Sync
+// Core 1: 100% Dedicated Instant RFID Sensing, Hardware Buttons & OLED
+// =================================================================
+struct QROrderData {
+  volatile bool hasOrder;
+  char orderId[64];
+  float orderLitres;
+  char buyerName[64];
+  float amtRs;
+};
+
+volatile QROrderData incomingQrOrder = {false, "", 0.0, "", 0.0};
+volatile bool rfidSiliconOk = true;
+volatile byte rfidSiliconVer = 0x92;
+volatile bool oledSiliconOk = true;
+
+TaskHandle_t networkTaskHandle = NULL;
+void networkTask(void *pvParameters);
+void pollQROrdersCore0();
+void executeQrOrderCore1();
+
 // Flow Sensor Interrupt
 volatile unsigned long flowPulseCount = 0;
 void IRAM_ATTR flowPulseISR() {
@@ -149,70 +173,62 @@ float getQuantityCost(float litres) {
 // Har bar card pas aate hi instant read karega, kabhi lock nahi hoga!
 // =================================================================
 bool readCardClean(String &outUid) {
-  // 1. Hardware health sanity check: if SPI hung or chip glitch, recover fast
-  byte ver = rfid.PCD_ReadRegister(MFRC522::VersionReg);
-  if (ver == 0x00 || ver == 0xFF) {
-    rfid.PCD_Init();
-    rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
-    return false;
-  }
-
-  // 2. Clear residual FIFO bytes & command interrupts from previous attempts
-  rfid.PCD_WriteRegister(MFRC522::CommandReg, MFRC522::PCD_Idle);
-  rfid.PCD_WriteRegister(MFRC522::ComIrqReg, 0x7F);
-  rfid.PCD_WriteRegister(MFRC522::FIFOLevelReg, 0x80); // Flush FIFO
-
-  byte bufferATQA[2];
-  byte bufferSize = sizeof(bufferATQA);
-
-  // 3. Reset modulation registers
-  rfid.PCD_WriteRegister(MFRC522::TxModeReg, 0x00);
-  rfid.PCD_WriteRegister(MFRC522::RxModeReg, 0x00);
-  rfid.PCD_WriteRegister(MFRC522::ModWidthReg, 0x26);
-
-  // 4. Try standard REQA (PICC_CMD_REQA: detects fresh cards in IDLE state)
-  MFRC522::StatusCode status = rfid.PICC_RequestA(bufferATQA, &bufferSize);
-
-  // 5. If REQA fails, try WUPA (PICC_CMD_WUPA: wakes up cards in READY, HALT, or sleep state!)
-  if (status != MFRC522::STATUS_OK && status != MFRC522::STATUS_COLLISION) {
-    bufferSize = sizeof(bufferATQA);
-    status = rfid.PICC_WakeupA(bufferATQA, &bufferSize);
-  }
-
-  // 6. Card responded to either REQA or WUPA
-  if (status == MFRC522::STATUS_OK || status == MFRC522::STATUS_COLLISION) {
-    if (rfid.PICC_ReadCardSerial()) {
-      outUid = "";
-      for (byte i = 0; i < rfid.uid.size; i++) {
-        if (i > 0) outUid += " ";
-        if (rfid.uid.uidByte[i] < 0x10) outUid += "0";
-        outUid += String(rfid.uid.uidByte[i], HEX);
-      }
-      outUid.toUpperCase();
-
-      // Properly halt card & stop crypto
-      rfid.PICC_HaltA();
-      rfid.PCD_StopCrypto1();
-
-      // Quick 1ms RF field pulse to discharge passive card capacitor
-      // Prevents card staying stuck in HALT if held near reader!
-      rfid.PCD_AntennaOff();
-      delayMicroseconds(1000);
-      rfid.PCD_AntennaOn();
-      rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
-
-      return true;
-    } else {
-      // Collision or read glitch at edge of field: discharge card immediately
-      rfid.PCD_AntennaOff();
-      delay(15);
-      rfid.PCD_AntennaOn();
+  // 1. Periodic silicon sanity check (every 3 seconds - non-blocking)
+  static unsigned long lastSiliconCheck = 0;
+  unsigned long now = millis();
+  if (now - lastSiliconCheck >= 3000) {
+    lastSiliconCheck = now;
+    byte ver = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+    rfidSiliconOk = (ver != 0x00 && ver != 0xFF);
+    rfidSiliconVer = ver;
+    if (!rfidSiliconOk) {
+      Serial.println(F("⚠️ [RFID] Hardware SPI glitch detected! Auto-recovering RC522..."));
+      rfid.PCD_Init();
+      delay(10);
       rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
       return false;
     }
   }
 
-  return false;
+  // 2. Clear interrupts & idle transceiver
+  rfid.PCD_WriteRegister(MFRC522::CommandReg, MFRC522::PCD_Idle);
+  rfid.PCD_WriteRegister(MFRC522::ComIrqReg, 0x7F);
+  rfid.PCD_WriteRegister(MFRC522::FIFOLevelReg, 0x80);
+
+  byte bufferATQA[2];
+  byte bufferSize = sizeof(bufferATQA);
+
+  // 3. Standard REQA: detects cards entering the field
+  MFRC522::StatusCode status = rfid.PICC_RequestA(bufferATQA, &bufferSize);
+
+  // 4. WUPA fallback: immediately detects cards that were halted or sleeping
+  if (status != MFRC522::STATUS_OK) {
+    bufferSize = sizeof(bufferATQA);
+    status = rfid.PICC_WakeupA(bufferATQA, &bufferSize);
+  }
+
+  if (status != MFRC522::STATUS_OK && status != MFRC522::STATUS_COLLISION) {
+    return false;
+  }
+
+  // 5. Read Card Serial UID
+  if (!rfid.PICC_ReadCardSerial()) {
+    return false;
+  }
+
+  outUid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (i > 0) outUid += " ";
+    if (rfid.uid.uidByte[i] < 0x10) outUid += "0";
+    outUid += String(rfid.uid.uidByte[i], HEX);
+  }
+  outUid.toUpperCase();
+
+  // Halt card & stop crypto cleanly so card can be re-scanned or another card scanned
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  return (outUid.length() > 0);
 }
 
 // =================================================================
@@ -940,11 +956,7 @@ bool checkPendingQROrders() {
         compHttp.POST(compPayload);
         compHttp.end();
 
-        // 🛡️ Full Post-QR RFID Reset & Antenna Power-Cycle
-        rfid.PCD_AntennaOff();
-        delay(25);
         rfid.PCD_Init();
-        rfid.PCD_AntennaOn();
         rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
         lastScannedUID = "";
         lastScanTime = 0;
@@ -969,6 +981,208 @@ bool checkPendingQROrders() {
 
 // =================================================================
 // 🔄 CARD SCAN HANDLER (Online + Seamless Flash Memory Offline)
+void pollQROrdersCore0() {
+  if (!wifiConnected || isDispensing || incomingQrOrder.hasOrder) return;
+
+  int rssiDbm = WiFi.RSSI();
+  String ssidName = WiFi.SSID();
+  ssidName.replace(" ", "%20");
+  String espIp = WiFi.localIP().toString();
+  uint32_t freeRam = ESP.getFreeHeap();
+  uint32_t uptimeSec = millis() / 1000;
+  String rfidVerStr = "0x" + String(rfidSiliconVer, HEX);
+
+  String telemetryUrl = "/api/machine/pending?rfid_ok=" + String(rfidSiliconOk ? "1" : "0") +
+                        "&rfid_ver=" + rfidVerStr +
+                        "&oled_ok=" + String(oledSiliconOk ? "1" : "0") +
+                        "&ssid=" + ssidName +
+                        "&rssi=" + String(rssiDbm) +
+                        "&esp_ip=" + espIp +
+                        "&free_heap=" + String(freeRam) +
+                        "&uptime=" + String(uptimeSec);
+
+  HTTPClient http;
+  beginHttp(http, telemetryUrl);
+  http.setTimeout(1200);
+
+  int httpCode = http.GET();
+  if (httpCode == 200) {
+    String payload = http.getString();
+    http.end();
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, payload);
+    if (!err) {
+      String mStatus = doc["machine_status"] | "active";
+      isMachineInMaintenance = (mStatus == "maintenance");
+
+      if (doc["tank_current_litres"].is<float>()) {
+        tankWaterRemaining = doc["tank_current_litres"].as<float>();
+      }
+
+      if (doc["price_tiers"].is<JsonObject>()) {
+        JsonObject pt = doc["price_tiers"];
+        if (pt["1"].is<float>())  price1L  = pt["1"].as<float>();
+        if (pt["2"].is<float>())  price2L  = pt["2"].as<float>();
+        if (pt["5"].is<float>())  price5L  = pt["5"].as<float>();
+        if (pt["10"].is<float>()) price10L = pt["10"].as<float>();
+        if (pt["15"].is<float>()) price15L = pt["15"].as<float>();
+        if (pt["20"].is<float>()) price20L = pt["20"].as<float>();
+      }
+
+      if (doc["auto_mode"].is<bool>()) {
+        autoModeEnabled = doc["auto_mode"].as<bool>();
+        prefs.putBool("auto_mode", autoModeEnabled);
+      }
+      if (doc["auto_litres"].is<float>()) {
+        autoModeLitres = doc["auto_litres"].as<float>();
+        prefs.putFloat("auto_l", autoModeLitres);
+      }
+      if (doc["auto_amount_rs"].is<float>()) {
+        autoModeAmountRs = doc["auto_amount_rs"].as<float>();
+        prefs.putFloat("auto_rs", autoModeAmountRs);
+      }
+
+      if (doc["has_order"] == true && !isMachineInMaintenance && !isDispensing) {
+        String oId = doc["order_id"].as<String>();
+        float oLitres = doc["litres"].as<float>();
+        if (oLitres > 20.0) oLitres = 20.0;
+        String bName = doc["customer_name"].as<String>();
+        float aRs = doc["amount_rs"] | 0.0;
+
+        strncpy((char*)incomingQrOrder.orderId, oId.c_str(), sizeof(incomingQrOrder.orderId) - 1);
+        incomingQrOrder.orderLitres = oLitres;
+        strncpy((char*)incomingQrOrder.buyerName, bName.c_str(), sizeof(incomingQrOrder.buyerName) - 1);
+        incomingQrOrder.amtRs = aRs;
+        incomingQrOrder.hasOrder = true;
+      }
+    }
+  } else {
+    http.end();
+  }
+}
+
+void networkTask(void *pvParameters) {
+  Serial.println(F("🌐 [CORE 0] Background Network & Cloud Sync Task Running!"));
+  unsigned long lastQRPoll = 0;
+  unsigned long lastCardSync = 0;
+
+  while (true) {
+    unsigned long now = millis();
+
+    // 1. Maintain WiFi connection on Core 0 (never blocks RFID!)
+    if (now - lastWiFiCheck >= 6000) {
+      lastWiFiCheck = now;
+      if (WiFi.status() == WL_CONNECTED) {
+        wifiConnected = true;
+      } else {
+        wifiConnected = (wifiMulti.run() == WL_CONNECTED);
+      }
+    }
+
+    // 2. Poll QR orders if connected and idle
+    if (wifiConnected && !isDispensing && !incomingQrOrder.hasOrder) {
+      if (now - lastQRPoll >= 1500) {
+        lastQRPoll = now;
+        pollQROrdersCore0();
+      }
+    }
+
+    // 3. Periodic card sync & offline queue upload
+    if (wifiConnected && !isDispensing) {
+      if (now - lastCardSync >= 30000) {
+        lastCardSync = now;
+        syncCardsAndOfflineQueue();
+      }
+    }
+
+    // Yield Core 0 CPU
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+void executeQrOrderCore1() {
+  if (!incomingQrOrder.hasOrder || isDispensing) return;
+
+  String orderId = String((char*)incomingQrOrder.orderId);
+  float orderLitres = incomingQrOrder.orderLitres;
+  String buyerName = String((char*)incomingQrOrder.buyerName);
+  float amtRs = incomingQrOrder.amtRs;
+
+  Serial.println("[QR] Executing received payment on Core 1!");
+  showScreen("QR PAYMENT SUCCESS", "User: " + buyerName, "Amount: Rs." + String(amtRs, 1), "Litres: " + String(orderLitres, 1) + "L");
+  beep(2, 150, 1600);
+  delay(800);
+
+  if (tankWaterRemaining <= 2.0) {
+    showScreen("TANKI KHALI HAI!", "Pani Uplabdh Nahi", "Paisa Auto-Refund", "24h me wapas");
+    beep(3, 200, 600);
+    HTTPClient compHttp;
+    beginHttp(compHttp, "/api/machine/complete");
+    compHttp.addHeader("Content-Type", "application/json");
+
+    JsonDocument failDoc;
+    failDoc["order_id"] = orderId;
+    failDoc["actual_litres"] = 0.0;
+    failDoc["status"] = "failed_no_water";
+    failDoc["reason"] = "Tank Khali";
+    String failPayload;
+    serializeJson(failDoc, failPayload);
+    compHttp.POST(failPayload);
+    compHttp.end();
+    delay(2000);
+    incomingQrOrder.hasOrder = false;
+    return;
+  }
+
+  if (!autoModeEnabled) {
+    if (!waitForStartButton(buyerName, orderLitres)) {
+      HTTPClient cancelHttp;
+      beginHttp(cancelHttp, "/api/machine/complete");
+      cancelHttp.addHeader("Content-Type", "application/json");
+
+      JsonDocument cancelDoc;
+      cancelDoc["order_id"] = orderId;
+      cancelDoc["actual_litres"] = 0.0;
+      cancelDoc["status"] = "cancelled_user";
+      cancelDoc["reason"] = "Jar Nahi Lagaya / Cancelled";
+      String cancelPayload;
+      serializeJson(cancelDoc, cancelPayload);
+      cancelHttp.POST(cancelPayload);
+      cancelHttp.end();
+      incomingQrOrder.hasOrder = false;
+      return;
+    }
+  } else {
+    showScreen("AUTO DISPENSE", buyerName, "Amount: Rs." + String(amtRs, 1), String(orderLitres, 1) + "L Paani Chalu..");
+    beep(2, 60, 1800);
+    delay(800);
+  }
+
+  float dispensed = dispenseWater(buyerName, orderLitres);
+
+  HTTPClient compHttp;
+  beginHttp(compHttp, "/api/machine/complete");
+  compHttp.addHeader("Content-Type", "application/json");
+
+  JsonDocument completeDoc;
+  completeDoc["order_id"] = orderId;
+  completeDoc["actual_litres"] = dispensed;
+  completeDoc["status"] = (dispensed >= (orderLitres * 0.5)) ? "completed" : "failed_no_water";
+  String compPayload;
+  serializeJson(completeDoc, compPayload);
+  compHttp.POST(compPayload);
+  compHttp.end();
+
+  rfid.PCD_Init();
+  rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
+  lastScannedUID = "";
+  lastScanTime = 0;
+  isDispensing = false;
+  lastOledRefresh = millis();
+  incomingQrOrder.hasOrder = false;
+}
+
 // =================================================================
 void handleCardScanned(String uid, float preselectedLitres) {
   if (isDispensing) return;
@@ -1179,11 +1393,7 @@ void handleCardScanned(String uid, float preselectedLitres) {
     delay(2500);
   }
 
-  // 🛡️ FULL POST-DISPENSE RFID RECOVERY
-  rfid.PCD_AntennaOff();
-  delay(25);
   rfid.PCD_Init();
-  rfid.PCD_AntennaOn();
   rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
 
   // Clear trackers so tapping immediately after dispense is recognized as fresh
@@ -1466,6 +1676,12 @@ void handleAutoModeConfigMenu() {
 void loop() {
   if (isDispensing) return;
 
+  // ⚡ 0. PROCESS ANY INCOMING QR ORDER FROM CORE 0 IMMEDIATELY
+  if (incomingQrOrder.hasOrder) {
+    executeQrOrderCore1();
+    return;
+  }
+
   // 🛠️ REMOTE MAINTENANCE / OFFLINE MODE
   if (isMachineInMaintenance) {
     unsigned long now = millis();
@@ -1473,10 +1689,7 @@ void loop() {
       lastOledRefresh = now;
       showScreen("ASHA RO WATER", "MACHINE ABHI BAND", "HAI (OFFLINE)", "Maintenance Mode");
     }
-    if (now - lastQRPollTime >= 1500) {
-      lastQRPollTime = now;
-      checkPendingQROrders();
-    }
+// QR polling handled on Core 0 in background
     String mUid = "";
     if (readCardClean(mUid)) {
       beep(3, 150, 700);
@@ -1537,20 +1750,7 @@ void loop() {
 
   unsigned long now = millis();
 
-  // 4. WiFi Status Check every 8 seconds (non-blocking)
-  checkWiFiConnection();
-
-  // 5. Fast QR Order Poll every 1.5 seconds (Lightning-Fast Response!)
-  if (now - lastQRPollTime >= 2500) {
-    lastQRPollTime = now;
-    checkPendingQROrders();
-  }
-
-  // 6. Background Sync every 30 seconds
-  if (now - lastCardSyncTime >= 30000) {
-    lastCardSyncTime = now;
-    syncCardsAndOfflineQueue();
-  }
+  // Note: WiFi connection, QR polling, and cloud sync run on Core 0 in background!
 
   // 7. Ready Screen Refresh every 4 seconds
   if (now - lastOledRefresh >= 4000) {
