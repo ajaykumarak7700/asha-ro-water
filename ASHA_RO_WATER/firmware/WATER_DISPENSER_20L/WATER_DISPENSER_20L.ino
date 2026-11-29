@@ -1003,7 +1003,7 @@ void pollQROrdersCore0() {
 
   HTTPClient http;
   beginHttp(http, telemetryUrl);
-  http.setTimeout(1200);
+  http.setTimeout(4000); // 4s timeout for stable HTTPS to Render Cloud
 
   int httpCode = http.GET();
   if (httpCode == 200) {
@@ -1573,7 +1573,7 @@ void setup() {
   wifiMulti.addAP("Airtel_Asha Digital Center", "Ajay@6341#"); // Shop / Digital Center Wi-Fi
 
   int wifiTries = 0;
-  while (wifiMulti.run() != WL_CONNECTED && wifiTries < 12) {
+  while (wifiMulti.run() != WL_CONNECTED && wifiTries < 25) {
     delay(200);
     wifiTries++;
   }
@@ -1589,6 +1589,18 @@ void setup() {
     beep(1, 150, 1000);
   }
   delay(800);
+
+  // 7. 🚀 Launch Dedicated Background Network & QR Polling Task on Core 0
+  xTaskCreatePinnedToCore(
+    networkTask,
+    "NetworkTask",
+    8192,
+    NULL,
+    1,
+    &networkTaskHandle,
+    0  // Pin to Core 0 (Never blocks RFID on Core 1)
+  );
+  Serial.println(F("🚀 [CORE 0] Background Network & Cloud Sync Task Created!"));
 }
 
 // =================================================================
