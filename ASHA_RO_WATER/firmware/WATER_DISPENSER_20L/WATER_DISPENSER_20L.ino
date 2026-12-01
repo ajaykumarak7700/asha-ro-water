@@ -29,8 +29,11 @@
 #include <WiFiMulti.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <HTTPUpdate.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+
+#define FIRMWARE_VERSION "2.6-INSTANT-OTA"
 
 WiFiMulti wifiMulti;
 Preferences prefs;
@@ -44,6 +47,15 @@ String      activeServerBase = CLOUD_SERVER_URL;
 
 WiFiClientSecure secClient;
 WiFiClient       normalClient;
+SemaphoreHandle_t netMutex = NULL; // Guards ALL TLS/HTTP calls across Core 0 & Core 1
+
+bool lockNet(uint32_t timeoutMs = 5000) {
+  if (netMutex == NULL) return true;
+  return (xSemaphoreTake(netMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE);
+}
+void unlockNet() {
+  if (netMutex != NULL) xSemaphoreGive(netMutex);
+}
 
 bool beginHttp(HTTPClient &http, String pathAndQuery) {
   String fullUrl = activeServerBase + pathAndQuery;
@@ -128,8 +140,9 @@ volatile bool oledSiliconOk = true;
 
 TaskHandle_t networkTaskHandle = NULL;
 void networkTask(void *pvParameters);
-void pollQROrdersCore0();
+void pollQROrdersCore0(bool busyMode = false);
 void executeQrOrderCore1();
+void performCloudOtaIfRequested(const String& otaUrl);
 
 // Flow Sensor Interrupt
 volatile unsigned long flowPulseCount = 0;
@@ -138,10 +151,11 @@ void IRAM_ATTR flowPulseISR() {
 }
 
 // Runtime State
-bool isDispensing          = false;
-String lastScannedUID      = "";
-unsigned long lastScanTime = 0;
-bool wifiConnected         = false;
+volatile bool isDispensing   = false;
+volatile bool forceSyncNow   = false;
+String lastScannedUID        = "";
+unsigned long lastScanTime   = 0;
+volatile bool wifiConnected  = false;
 
 unsigned long lastQRPollTime   = 0;
 unsigned long lastCardSyncTime = 0;
@@ -557,11 +571,11 @@ void handleBalanceEnquiry() {
       String custName = isKnown ? prefs.getString(nKey.c_str(), "Customer") : "Customer";
       float localBal = isKnown ? prefs.getFloat(("b_" + uidClean).c_str(), 0.0) : 0.0;
 
-      // 2. Fetch latest online if connected
-      if (WiFi.status() == WL_CONNECTED) {
+      // 2. Fetch latest online if connected (thread-safe)
+      if (WiFi.status() == WL_CONNECTED && lockNet(2000)) {
         HTTPClient http;
         beginHttp(http, "/api/card/" + uidClean);
-        http.setTimeout(1200);
+        http.setTimeout(1500);
         int code = http.GET();
         if (code == 200) {
           JsonDocument doc;
@@ -575,6 +589,7 @@ void handleBalanceEnquiry() {
           }
         }
         http.end();
+        unlockNet();
       }
 
       beep(2, 70, 1700);
@@ -999,10 +1014,28 @@ bool checkPendingQROrders() {
   return false;
 }
 
+void performCloudOtaIfRequested(const String& otaUrl) {
+  if (otaUrl.length() < 10 || isDispensing) return;
+  Serial.println("☁️ [OTA] Starting Cloud Firmware Update from: " + otaUrl);
+  showScreen("CLOUD UPDATE...", "Naya Software", "Download Ho Raha", "Band Na Karein!");
+
+  WiFiClientSecure otaSecClient;
+  otaSecClient.setInsecure();
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  t_httpUpdate_return ret = httpUpdate.update(otaSecClient, otaUrl);
+  if (ret == HTTP_UPDATE_FAILED) {
+    Serial.printf("⚠️ [OTA] Update failed (%d): %s\n", httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
+    showScreen("OTA FAILED", "Continuing Old", "System Ready!", "");
+    delay(1500);
+  }
+}
+
 // =================================================================
-// 🔄 CARD SCAN HANDLER (Online + Seamless Flash Memory Offline)
-void pollQROrdersCore0() {
-  if (!wifiConnected || isDispensing || incomingQrOrder.hasOrder) return;
+// 🔄 BACKGROUND POLLING & TELEMETRY (Core 0 Only, Mutex-Guarded)
+void pollQROrdersCore0(bool busyMode) {
+  if (!wifiConnected) return;
+  if (!busyMode && (isDispensing || incomingQrOrder.hasOrder)) return;
+  if (!lockNet(2500)) return;
 
   int rssiDbm = WiFi.RSSI();
   String ssidName = WiFi.SSID();
@@ -1019,17 +1052,23 @@ void pollQROrdersCore0() {
                         "&rssi=" + String(rssiDbm) +
                         "&esp_ip=" + espIp +
                         "&free_heap=" + String(freeRam) +
-                        "&uptime=" + String(uptimeSec);
+                        "&uptime=" + String(uptimeSec) +
+                        "&fw=" + String(FIRMWARE_VERSION) +
+                        (busyMode ? "&busy=1" : "");
 
   HTTPClient http;
   beginHttp(http, telemetryUrl);
   http.setTimeout(4000); // 4s timeout for stable HTTPS to Render Cloud
 
   int httpCode = http.GET();
+  String payload = "";
   if (httpCode == 200) {
-    String payload = http.getString();
-    http.end();
+    payload = http.getString();
+  }
+  http.end();
+  unlockNet();
 
+  if (httpCode == 200 && payload.length() > 0) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, payload);
     if (!err) {
@@ -1038,6 +1077,21 @@ void pollQROrdersCore0() {
 
       if (doc["tank_current_litres"].is<float>()) {
         tankWaterRemaining = doc["tank_current_litres"].as<float>();
+      }
+
+      if (doc["flow_stall_seconds"].is<int>()) {
+        int fSec = doc["flow_stall_seconds"].as<int>();
+        if (fSec >= 2 && fSec <= 60 && fSec != flowStallSeconds) {
+          flowStallSeconds = fSec;
+          prefs.putInt("stall_sec", flowStallSeconds);
+        }
+      }
+      if (doc["pulses_per_litre"].is<float>()) {
+        float ppl = doc["pulses_per_litre"].as<float>();
+        if (ppl >= 50.0 && ppl <= 3000.0 && abs(ppl - pulsesPerLitre) > 0.5) {
+          pulsesPerLitre = ppl;
+          prefs.putFloat("pulse_per_l", pulsesPerLitre);
+        }
       }
 
       if (doc["price_tiers"].is<JsonObject>()) {
@@ -1063,7 +1117,7 @@ void pollQROrdersCore0() {
         prefs.putFloat("auto_rs", autoModeAmountRs);
       }
 
-      if (doc["has_order"] == true && !isMachineInMaintenance && !isDispensing) {
+      if (!busyMode && doc["has_order"] == true && !isMachineInMaintenance && !isDispensing) {
         String oId = doc["order_id"].as<String>();
         float oLitres = doc["litres"].as<float>();
         if (oLitres > 20.0) oLitres = 20.0;
@@ -1076,15 +1130,26 @@ void pollQROrdersCore0() {
         incomingQrOrder.amtRs = aRs;
         incomingQrOrder.hasOrder = true;
       }
+
+      // ☁️ Optional Cloud OTA Update trigger
+      if (!busyMode && !isDispensing && !incomingQrOrder.hasOrder && doc["ota_version"].is<const char*>() && doc["ota_url"].is<const char*>()) {
+        String targetVer = doc["ota_version"].as<String>();
+        String otaUrl = doc["ota_url"].as<String>();
+        if (targetVer.length() > 0 && targetVer != String(FIRMWARE_VERSION) && otaUrl.startsWith("https://")) {
+          if (lockNet(5000)) {
+            performCloudOtaIfRequested(otaUrl);
+            unlockNet();
+          }
+        }
+      }
     }
-  } else {
-    http.end();
   }
 }
 
 void networkTask(void *pvParameters) {
   Serial.println(F("🌐 [CORE 0] Background Network & Cloud Sync Task Running!"));
   unsigned long lastQRPoll = 0;
+  unsigned long lastBusyHeartbeat = 0;
   unsigned long lastCardSync = 0;
 
   while (true) {
@@ -1100,17 +1165,25 @@ void networkTask(void *pvParameters) {
       }
     }
 
-    // 2. Poll QR orders if connected and idle
-    if (wifiConnected && !isDispensing && !incomingQrOrder.hasOrder) {
-      if (now - lastQRPoll >= 1500) {
-        lastQRPoll = now;
-        pollQROrdersCore0();
+    // 2. Poll QR orders when idle, OR send busy heartbeat every 10s while dispensing
+    if (wifiConnected) {
+      if (!isDispensing && !incomingQrOrder.hasOrder) {
+        if (now - lastQRPoll >= 1500) {
+          lastQRPoll = now;
+          pollQROrdersCore0(false);
+        }
+      } else if (isDispensing) {
+        if (now - lastBusyHeartbeat >= 10000) {
+          lastBusyHeartbeat = now;
+          pollQROrdersCore0(true);
+        }
       }
     }
 
-    // 3. Periodic card sync & offline queue upload
+    // 3. Immediate card dispense sync OR periodic 30s card sync
     if (wifiConnected && !isDispensing) {
-      if (now - lastCardSync >= 30000) {
+      if (forceSyncNow || (now - lastCardSync >= 30000)) {
+        forceSyncNow = false;
         lastCardSync = now;
         syncCardsAndOfflineQueue();
       }
@@ -1137,19 +1210,23 @@ void executeQrOrderCore1() {
   if (tankWaterRemaining <= 2.0) {
     showScreen("TANKI KHALI HAI!", "Pani Uplabdh Nahi", "Paisa Auto-Refund", "24h me wapas");
     beep(3, 200, 600);
-    HTTPClient compHttp;
-    beginHttp(compHttp, "/api/machine/complete");
-    compHttp.addHeader("Content-Type", "application/json");
+    if (lockNet(4000)) {
+      HTTPClient compHttp;
+      beginHttp(compHttp, "/api/machine/complete");
+      compHttp.addHeader("Content-Type", "application/json");
+      compHttp.setTimeout(3500);
 
-    JsonDocument failDoc;
-    failDoc["order_id"] = orderId;
-    failDoc["actual_litres"] = 0.0;
-    failDoc["status"] = "failed_no_water";
-    failDoc["reason"] = "Tank Khali";
-    String failPayload;
-    serializeJson(failDoc, failPayload);
-    compHttp.POST(failPayload);
-    compHttp.end();
+      JsonDocument failDoc;
+      failDoc["order_id"] = orderId;
+      failDoc["actual_litres"] = 0.0;
+      failDoc["status"] = "failed_no_water";
+      failDoc["reason"] = "Tank Khali";
+      String failPayload;
+      serializeJson(failDoc, failPayload);
+      compHttp.POST(failPayload);
+      compHttp.end();
+      unlockNet();
+    }
     delay(2000);
     incomingQrOrder.hasOrder = false;
     return;
@@ -1157,19 +1234,23 @@ void executeQrOrderCore1() {
 
   if (!autoModeEnabled) {
     if (!waitForStartButton(buyerName, orderLitres)) {
-      HTTPClient cancelHttp;
-      beginHttp(cancelHttp, "/api/machine/complete");
-      cancelHttp.addHeader("Content-Type", "application/json");
+      if (lockNet(4000)) {
+        HTTPClient cancelHttp;
+        beginHttp(cancelHttp, "/api/machine/complete");
+        cancelHttp.addHeader("Content-Type", "application/json");
+        cancelHttp.setTimeout(3500);
 
-      JsonDocument cancelDoc;
-      cancelDoc["order_id"] = orderId;
-      cancelDoc["actual_litres"] = 0.0;
-      cancelDoc["status"] = "cancelled_user";
-      cancelDoc["reason"] = "Jar Nahi Lagaya / Cancelled";
-      String cancelPayload;
-      serializeJson(cancelDoc, cancelPayload);
-      cancelHttp.POST(cancelPayload);
-      cancelHttp.end();
+        JsonDocument cancelDoc;
+        cancelDoc["order_id"] = orderId;
+        cancelDoc["actual_litres"] = 0.0;
+        cancelDoc["status"] = "cancelled_user";
+        cancelDoc["reason"] = "Jar Nahi Lagaya / Cancelled";
+        String cancelPayload;
+        serializeJson(cancelDoc, cancelPayload);
+        cancelHttp.POST(cancelPayload);
+        cancelHttp.end();
+        unlockNet();
+      }
       incomingQrOrder.hasOrder = false;
       return;
     }
@@ -1181,18 +1262,22 @@ void executeQrOrderCore1() {
 
   float dispensed = dispenseWater(buyerName, orderLitres);
 
-  HTTPClient compHttp;
-  beginHttp(compHttp, "/api/machine/complete");
-  compHttp.addHeader("Content-Type", "application/json");
+  if (lockNet(4500)) {
+    HTTPClient compHttp;
+    beginHttp(compHttp, "/api/machine/complete");
+    compHttp.addHeader("Content-Type", "application/json");
+    compHttp.setTimeout(4000);
 
-  JsonDocument completeDoc;
-  completeDoc["order_id"] = orderId;
-  completeDoc["actual_litres"] = dispensed;
-  completeDoc["status"] = (dispensed >= (orderLitres * 0.5)) ? "completed" : "failed_no_water";
-  String compPayload;
-  serializeJson(completeDoc, compPayload);
-  compHttp.POST(compPayload);
-  compHttp.end();
+    JsonDocument completeDoc;
+    completeDoc["order_id"] = orderId;
+    completeDoc["actual_litres"] = dispensed;
+    completeDoc["status"] = (dispensed >= (orderLitres * 0.5)) ? "completed" : "failed_no_water";
+    String compPayload;
+    serializeJson(completeDoc, compPayload);
+    compHttp.POST(compPayload);
+    compHttp.end();
+    unlockNet();
+  }
 
   rfid.PCD_Init();
   rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
@@ -1233,40 +1318,43 @@ void handleCardScanned(String uid, float preselectedLitres) {
   bool onlineSuccess = (WiFi.status() == WL_CONNECTED);
   float effectiveBal = localBal;
 
-  // ⚡ SUPERFAST: If card is new/unknown locally, query server. If known, respond in 0ms!
+  // ⚡ SUPERFAST: If card is new/unknown locally, query server safely via netMutex. If known, respond in 0ms!
   if (!isKnownLocally && WiFi.status() == WL_CONNECTED) {
     showScreen("CARD SCAN HUA", "UID: " + uidClean, "Server pe jaanch...", "Please wait...");
-    HTTPClient http;
-    beginHttp(http, "/api/card/" + uidClean);
-    http.setTimeout(1800);
+    if (lockNet(3500)) {
+      HTTPClient http;
+      beginHttp(http, "/api/card/" + uidClean);
+      http.setTimeout(2500);
 
-    int httpCode = http.GET();
-    if (httpCode == 200) {
-      String payload = http.getString();
-      http.end();
-
-      JsonDocument doc;
-      if (!deserializeJson(doc, payload) && doc["success"] == true) {
-        custName = doc["data"]["name"].as<String>();
-        String status = doc["data"]["status"] | "active";
-        isActive = (status != "blocked");
-        long balPaise = doc["data"]["balance_paise"] | 0;
-        effectiveBal = (float)balPaise / 100.0;
-        localBal = effectiveBal;
-
-        prefs.putString(nKey.c_str(), custName);
-        prefs.putFloat(("b_" + uidClean).c_str(), localBal);
-        prefs.putBool(("k_" + uidClean).c_str(), isActive);
-        isKnownLocally = true;
+      int httpCode = http.GET();
+      String payload = "";
+      if (httpCode == 200) {
+        payload = http.getString();
       }
-    } else if (httpCode == 404) {
       http.end();
-      showScreen("UNREGISTERED CARD", "UID: " + uidClean, "Admin me Card jodein", "");
-      beep(3, 120, 700);
-      delay(2000);
-      return;
-    } else {
-      http.end();
+      unlockNet();
+
+      if (httpCode == 200 && payload.length() > 0) {
+        JsonDocument doc;
+        if (!deserializeJson(doc, payload) && doc["success"] == true) {
+          custName = doc["data"]["name"].as<String>();
+          String status = doc["data"]["status"] | "active";
+          isActive = (status != "blocked");
+          long balPaise = doc["data"]["balance_paise"] | 0;
+          effectiveBal = (float)balPaise / 100.0;
+          localBal = effectiveBal;
+
+          prefs.putString(nKey.c_str(), custName);
+          prefs.putFloat(("b_" + uidClean).c_str(), localBal);
+          prefs.putBool(("k_" + uidClean).c_str(), isActive);
+          isKnownLocally = true;
+        }
+      } else if (httpCode == 404) {
+        showScreen("UNREGISTERED CARD", "UID: " + uidClean, "Admin me Card jodein", "");
+        beep(3, 120, 700);
+        delay(2000);
+        return;
+      }
     }
   }
 
@@ -1365,52 +1453,26 @@ void handleCardScanned(String uid, float preselectedLitres) {
   }
 
   float afterBal = effectiveBal - costRs;
+  if (afterBal < 0.0) afterBal = 0.0;
 
-  if (onlineSuccess) {
-    HTTPClient dspHttp;
-    
-    beginHttp(dspHttp, "/api/dispense");
-    dspHttp.addHeader("Content-Type", "application/json");
-    dspHttp.setTimeout(2500);
+  // ⚡ INSTANT ZERO-WAIT DISPENSE: Start pump immediately on Core 1 without blocking on HTTPS!
+  // Server ledger sync happens safely in background on Core 0 right after dispense finishes.
+  float actualDispensed = dispenseWater(custName, litresToGive);
 
-    JsonDocument dspDoc;
-    dspDoc["card_uid"] = uidClean;
-    dspDoc["litres"] = litresToGive;
-    String dspPayload;
-    serializeJson(dspDoc, dspPayload);
-    dspHttp.POST(dspPayload);
-    dspHttp.end();
+  if (actualDispensed < 0.2) {
+    // Dry-run / tank empty: local balance remains untouched, zero server deduction!
+    prefs.putFloat(("b_" + uidClean).c_str(), effectiveBal);
+    showScreen("TANK KHALI HAI!", "Paisa Wapas Hua", "Bal: Rs." + String(effectiveBal, 1), "");
+    beep(3, 150, 700);
+    delay(2500);
   } else {
+    // Success: deduct local balance & queue instant background upload on Core 0
+    prefs.putFloat(("b_" + uidClean).c_str(), afterBal);
     int offCount = prefs.getInt("off_count", 0);
     prefs.putString(("off_u_" + String(offCount)).c_str(), uidClean);
     prefs.putFloat(("off_l_" + String(offCount)).c_str(), litresToGive);
     prefs.putInt("off_count", offCount + 1);
-  }
-
-  prefs.putFloat(("b_" + uidClean).c_str(), afterBal);
-
-  float actualDispensed = dispenseWater(custName, litresToGive);
-
-  if (actualDispensed < 0.2) {
-    prefs.putFloat(("b_" + uidClean).c_str(), effectiveBal);
-    if (onlineSuccess) {
-      HTTPClient refHttp;
-      
-      beginHttp(refHttp, "/api/card-dispense-refund");
-      refHttp.addHeader("Content-Type", "application/json");
-
-      JsonDocument refDoc;
-      refDoc["card_uid"] = uidClean;
-      refDoc["deducted_litres"] = litresToGive;
-      refDoc["actual_litres"] = 0.0;
-      String refPayload;
-      serializeJson(refDoc, refPayload);
-      refHttp.POST(refPayload);
-      refHttp.end();
-    }
-    showScreen("TANK KHALI HAI!", "Paisa Wapas Hua", "Bal: Rs." + String(effectiveBal, 1), "");
-    beep(3, 150, 700);
-    delay(2500);
+    forceSyncNow = true;
   }
 
   rfid.PCD_Init();
@@ -1433,15 +1495,16 @@ void handleCardScanned(String uid, float preselectedLitres) {
 }
 
 // =================================================================
-// 📶 SYNC CARDS & OFFLINE QUEUE
+// 📶 SYNC CARDS & OFFLINE QUEUE (Mutex-Guarded)
 // =================================================================
 void syncCardsAndOfflineQueue() {
   if (WiFi.status() != WL_CONNECTED || isDispensing) return;
 
-  // 1. Upload offline queue
+  // 1. Upload pending/offline dispenses FIRST
   int offCount = prefs.getInt("off_count", 0);
-  if (offCount > 0) {
-    Serial.printf("[SYNC] Uploading %d offline transactions...\n", offCount);
+  bool uploadPending = (offCount > 0);
+  if (uploadPending) {
+    Serial.printf("[SYNC] Uploading %d pending card transactions...\n", offCount);
     JsonDocument uploadDoc;
     JsonArray records = uploadDoc["records"].to<JsonArray>();
     for (int i = 0; i < offCount; i++) {
@@ -1452,27 +1515,37 @@ void syncCardsAndOfflineQueue() {
     String uploadJson;
     serializeJson(uploadDoc, uploadJson);
 
-    HTTPClient upHttp;
-    beginHttp(upHttp, "/api/machine/offline-sync");
-    upHttp.addHeader("Content-Type", "application/json");
-    upHttp.setTimeout(3000);
-    int upCode = upHttp.POST(uploadJson);
-    upHttp.end();
-    if (upCode == 200) {
-      prefs.putInt("off_count", 0);
-      Serial.println("[SYNC] Offline queue cleared!");
+    if (lockNet(3500)) {
+      HTTPClient upHttp;
+      beginHttp(upHttp, "/api/machine/offline-sync");
+      upHttp.addHeader("Content-Type", "application/json");
+      upHttp.setTimeout(3500);
+      int upCode = upHttp.POST(uploadJson);
+      upHttp.end();
+      unlockNet();
+
+      if (upCode == 200) {
+        prefs.putInt("off_count", 0);
+        uploadPending = false;
+        Serial.println("[SYNC] Card dispense queue synced & cleared!");
+      }
     }
   }
 
-  // 2. Download authorized cards & tier prices
+  // 2. Download authorized cards & tier prices (only overwrite balances if no unsynced local deductions)
+  if (!lockNet(3500)) return;
   HTTPClient syncHttp;
   beginHttp(syncHttp, "/api/machine/sync-cards");
   syncHttp.setTimeout(3500);
   int syncCode = syncHttp.GET();
+  String payload = "";
   if (syncCode == 200) {
-    String payload = syncHttp.getString();
-    syncHttp.end();
+    payload = syncHttp.getString();
+  }
+  syncHttp.end();
+  unlockNet();
 
+  if (syncCode == 200 && payload.length() > 0) {
     JsonDocument syncDoc;
     if (!deserializeJson(syncDoc, payload) && syncDoc["success"] == true) {
       if (syncDoc["flow_stall_seconds"].is<int>()) {
@@ -1507,21 +1580,21 @@ void syncCardsAndOfflineQueue() {
         prefs.putFloat("auto_rs", autoModeAmountRs);
       }
 
-      JsonArray cards = syncDoc["cards"].as<JsonArray>();
-      for (JsonObject c : cards) {
-        String cUid = c["uid"].as<String>();
-        String cName = c["name"].as<String>();
-        float cBal = c["balance_rs"].as<float>();
-        String cStatus = c["status"] | "active";
-        bool cActive = (cStatus != "blocked");
-        prefs.putString(("n_" + cUid).c_str(), cName);
-        prefs.putFloat(("b_" + cUid).c_str(), cBal);
-        prefs.putBool(("k_" + cUid).c_str(), cActive);
+      if (!uploadPending && !isDispensing) {
+        JsonArray cards = syncDoc["cards"].as<JsonArray>();
+        for (JsonObject c : cards) {
+          String cUid = c["uid"].as<String>();
+          String cName = c["name"].as<String>();
+          float cBal = c["balance_rs"].as<float>();
+          String cStatus = c["status"] | "active";
+          bool cActive = (cStatus != "blocked");
+          prefs.putString(("n_" + cUid).c_str(), cName);
+          prefs.putFloat(("b_" + cUid).c_str(), cBal);
+          prefs.putBool(("k_" + cUid).c_str(), cActive);
+        }
+        Serial.printf("[SYNC] Synced %d cards to flash!\n", cards.size());
       }
-      Serial.printf("[SYNC] Synced %d cards to flash!\n", cards.size());
     }
-  } else {
-    syncHttp.end();
   }
 }
 
@@ -1531,7 +1604,8 @@ void syncCardsAndOfflineQueue() {
 void setup() {
   Serial.begin(115200);
   delay(150);
-  Serial.println("=== ASHA RO WATER SYSTEM v2.5 STARTING ===");
+  Serial.println("=== ASHA RO WATER SYSTEM " FIRMWARE_VERSION " STARTING ===");
+  netMutex = xSemaphoreCreateMutex();
 
   // 0. Preferences Flash Memory
   prefs.begin("asha_ro", false);

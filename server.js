@@ -225,9 +225,11 @@ function deductTankWater(db, litres) {
 
 function getLitresForAmount(amt, db) {
   const tiers = getPriceTiers(db);
-  for (const [lStr, price] of Object.entries(tiers)) {
-    if (Math.abs(amt - price) < 0.05) {
-      return parseFloat(lStr);
+  // Check highest litre tier first (e.g. 20L before 15L if both share a price)
+  const sortedTiers = Object.entries(tiers).sort((a, b) => parseFloat(b[0]) - parseFloat(a[0]));
+  for (const [lStr, price] of sortedTiers) {
+    if (Math.abs(amt - parseFloat(price)) < 0.05) {
+      return Math.min(20.0, parseFloat(lStr));
     }
   }
   const rate_per_litre = (db.price?.paise_per_litre || 100) / 100.0;
@@ -1105,9 +1107,7 @@ app.post('/api/razorpay/verify-payment', (req, res) => {
     console.log(`✅ Razorpay Payment VERIFIED! Payment ID: ${razorpay_payment_id}, Amount: ₹${amt}`);
 
     const db = loadDB();
-    const rate_per_litre = (db.price.paise_per_litre || 100) / 100.0;
-    const rawLitres = Math.round((amt / rate_per_litre) * 10) / 10;
-    const litres = Math.min(20.0, rawLitres); // 🛑 Max 20L Safety Cutoff
+    const litres = getLitresForAmount(amt, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
 
     const buyerName = customer_name ? customer_name.trim() : (customer_id ? (db.customers.find(c => c.id === customer_id)?.name || 'QR Customer') : 'QR Customer');
 
@@ -1209,9 +1209,7 @@ app.post('/api/razorpay/webhook', (req, res) => {
         }
 
         if (!db.pending_orders.find(o => o.payment_id === payment_id)) {
-          const rate_per_litre = (db.price.paise_per_litre || 100) / 100.0;
-          const rawLitres = Math.round((amount_rs / rate_per_litre) * 10) / 10;
-          const litres = Math.min(20.0, rawLitres); // 🛑 Max 20L Safety Cutoff
+          const litres = getLitresForAmount(amount_rs, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
 
           const orderId = 'RZ_' + payment_id.slice(-8);
           db.pending_orders.push({
@@ -1283,9 +1281,7 @@ app.post('/api/cashfree/webhook', (req, res) => {
       payment_id = String(payment_id);
       const db = loadDB();
       if (!db.pending_orders.find(o => o.payment_id === payment_id)) {
-        const rate_per_litre = (db.price.paise_per_litre || 100) / 100.0;
-        const rawLitres = Math.round((amount_rs / rate_per_litre) * 10) / 10;
-        const litres = Math.min(20.0, rawLitres); // 🛑 Max 20L Safety Cutoff
+        const litres = getLitresForAmount(amount_rs, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
 
         const orderId = 'CF_' + payment_id.slice(-8);
         db.pending_orders.push({
@@ -1339,10 +1335,7 @@ app.post('/api/qr-buy-water', (req, res) => {
   }
 
   const db = loadDB();
-  const rate_per_litre = (db.price.paise_per_litre || 100) / 100.0;
-  // Calculate litres based on rate set in website
-  const rawLitres = Math.round((amt / rate_per_litre) * 10) / 10;
-  const litres = Math.min(20.0, rawLitres); // 🛑 Max 20L Safety Cutoff
+  const litres = getLitresForAmount(amt, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
 
   const orderId = 'ORD_' + uuidv4().substring(0, 8).toUpperCase();
   const buyerName = customer_name ? customer_name.trim() : (customer_id ? (db.customers.find(c => c.id === customer_id)?.name || 'QR Customer') : 'QR Customer');
@@ -1520,18 +1513,23 @@ app.get('/api/machine/pending', (req, res) => {
   if (req.query.esp_ip) machineDiagnostics.esp_ip = req.query.esp_ip;
   if (req.query.free_heap) machineDiagnostics.free_heap_bytes = parseInt(req.query.free_heap, 10);
   if (req.query.uptime) machineDiagnostics.uptime_sec = parseInt(req.query.uptime, 10);
+  if (req.query.fw) machineDiagnostics.firmware_version = req.query.fw;
   if (req.query.card) {
     machineDiagnostics.last_card_uid = req.query.card;
     machineDiagnostics.last_card_time = nowIST();
   }
+  const machineBusy = (req.query.busy === '1' || req.query.busy === 'true');
+  machineDiagnostics.is_dispensing = machineBusy;
 
   const machineOnline = (db.settings?.machine_status !== 'maintenance');
   const tankCur = db.settings?.tank_current_litres !== undefined ? db.settings.tank_current_litres : 1000;
   const tankCap = db.settings?.tank_capacity_litres !== undefined ? db.settings.tank_capacity_litres : 1000;
   const tiers = getPriceTiers(db);
+  const flowStallSec = parseInt(db.settings?.flow_stall_seconds || 6, 10);
+  const pulsesPerL = parseFloat(db.settings?.pulses_per_litre || 450.0);
 
-  // Find first active unexpired pending order (only if machine is active)
-  const order = machineOnline ? db.pending_orders.find(o => o.status === 'pending') : null;
+  // Find first active unexpired pending order (only if machine is active and NOT currently busy dispensing)
+  const order = (machineOnline && !machineBusy) ? db.pending_orders.find(o => o.status === 'pending') : null;
   if (order) {
     order.status = 'in_progress';
     order.started_at = nowIST();
@@ -1547,6 +1545,8 @@ app.get('/api/machine/pending', (req, res) => {
       tank_current_litres: tankCur,
       tank_capacity_litres: tankCap,
       price_tiers: tiers,
+      flow_stall_seconds: flowStallSec,
+      pulses_per_litre: pulsesPerL,
       auto_mode: db.settings?.auto_mode || false,
       auto_litres: parseFloat(db.settings?.auto_litres || 20.0),
       auto_amount_rs: parseFloat(db.settings?.auto_amount_rs !== undefined ? db.settings.auto_amount_rs : 15.0)
@@ -1562,6 +1562,8 @@ app.get('/api/machine/pending', (req, res) => {
     tank_current_litres: tankCur,
     tank_capacity_litres: tankCap,
     price_tiers: tiers,
+    flow_stall_seconds: flowStallSec,
+    pulses_per_litre: pulsesPerL,
     auto_mode: db.settings?.auto_mode || false,
     auto_litres: parseFloat(db.settings?.auto_litres || 20.0),
     auto_amount_rs: parseFloat(db.settings?.auto_amount_rs !== undefined ? db.settings.auto_amount_rs : 15.0)
@@ -1639,7 +1641,8 @@ app.post('/api/machine/toggle-status', (req, res) => {
 app.get('/api/machine/diagnostics', (req, res) => {
   const db = loadDB();
   const now = Date.now();
-  const isOnline = (now - machineDiagnostics.last_seen_ms) < 15000;
+  const onlineThresholdMs = machineDiagnostics.is_dispensing ? 120000 : 30000;
+  const isOnline = (now - machineDiagnostics.last_seen_ms) < onlineThresholdMs;
   const lastSeenSec = machineDiagnostics.last_seen_ms ? Math.round((now - machineDiagnostics.last_seen_ms) / 1000) : null;
   const cap = parseFloat(db.settings?.tank_capacity_litres || 1000);
   const cur = parseFloat(db.settings?.tank_current_litres !== undefined ? db.settings.tank_current_litres : 1000);
@@ -1905,11 +1908,12 @@ app.post('/api/card-dispense-refund', (req, res) => {
   const c = db.customers.find(x => x.card_uid && x.card_uid.replace(/\s+/g, '').toUpperCase() === cleanUid);
   if (!c) return res.status(404).json({ success: false, message: 'Customer nahi mila' });
 
-  const ratePerLitre = (db.price.paise_per_litre || 100) / 100.0;
   const reqLitres = parseFloat(deducted_litres) || 20.0;
   const actLitres = parseFloat(actual_litres) || 0.0;
   const unservedLitres = Math.max(0, reqLitres - actLitres);
-  const refundPaise = Math.round(unservedLitres * ratePerLitre * 100);
+  const fullCostRs = getCostForLitres(reqLitres, db);
+  const refundRs = (reqLitres > 0) ? (fullCostRs * (unservedLitres / reqLitres)) : 0;
+  const refundPaise = Math.round(refundRs * 100);
 
   if (refundPaise > 0) {
     db.wallets[c.id] = (db.wallets[c.id] || 0) + refundPaise;
@@ -1985,7 +1989,8 @@ app.post('/api/machine/offline-sync', (req, res) => {
     const cleanUid = r.card_uid.replace(/\s+/g, '').toUpperCase();
     const c = db.customers.find(x => x.card_uid && x.card_uid.replace(/\s+/g, '').toUpperCase() === cleanUid);
     const litres = parseFloat(r.litres) || (db.settings.default_card_litres || 2.0);
-    const costPaise = Math.round(litres * ratePerLitre * 100);
+    const costRs = getCostForLitres(litres, db);
+    const costPaise = Math.round(costRs * 100);
 
     const custId = c ? c.id : 'OFFLINE_' + cleanUid;
     const custName = c ? c.name : 'Unknown Card (' + cleanUid + ')';
