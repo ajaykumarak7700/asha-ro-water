@@ -2210,10 +2210,135 @@ app.post('/api/settings', (req, res) => {
   });
 });
 
-// ── GET transactions (all or per customer) ──
+// ── ACCOUNTING / HISAB-KITAB HELPERS (IST Timezone Accurate) ──
+function getCurrentISTDateStr() {
+  // 'en-CA' produces strict YYYY-MM-DD in Asia/Kolkata
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function parseISTDateKey(dateStr) {
+  if (!dateStr || typeof dateStr !== 'string') return '';
+  const s = dateStr.trim();
+  // Match D/M/YYYY or DD/MM/YYYY (e.g. "1/12/2026, 7:04:19 pm")
+  const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  // Match YYYY-MM-DD
+  const ymd = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (ymd) {
+    return `${ymd[1]}-${ymd[2]}-${ymd[3]}`;
+  }
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  }
+  return '';
+}
+
+function getFailedOrderRefs(db) {
+  const refs = new Set();
+  const failedStatuses = new Set(['expired', 'auto_refunded', 'refunded_cash', 'failed_no_water', 'cancelled_user', 'dismissed']);
+  for (const o of (db.pending_orders || [])) {
+    if (failedStatuses.has(o.status)) {
+      if (o.id) refs.add(o.id);
+      if (o.payment_id) refs.add(o.payment_id);
+    }
+  }
+  return refs;
+}
+
+function classifyTxn(t, failedOrderRefs) {
+  const note = String(t.note || '');
+  const uid = String(t.card_uid || '').toUpperCase();
+  const isFailedOrRefund = (
+    t.type === 'REFUND' ||
+    t.status === 'EXPIRED' ||
+    t.status === 'FAILED_NO_WATER' ||
+    t.status === 'AUTO_REFUNDED' ||
+    t.status === 'CANCELLED' ||
+    /EXPIRED|AUTO-REFUND|Auto-Refund|Cash Refund|CANCELLED|TANK KHALI|MOTOR ERROR|Water Not Dispensed/i.test(note) ||
+    (t.id && failedOrderRefs.has(t.id)) ||
+    (t.payment_ref && failedOrderRefs.has(t.payment_ref))
+  );
+  if (isFailedOrRefund) return 'REFUND';
+  if (t.type === 'RECHARGE') return 'RECHARGE';
+  if (t.type === 'CASHBACK') return 'CASHBACK';
+  if (t.type === 'DISPENSE') {
+    const isOnline = (
+      uid.includes('RAZORPAY') || uid.includes('CASHFREE') || uid.includes('UPI') || uid.includes('QR') ||
+      /Razorpay|Cashfree|QR Pay/i.test(note)
+    );
+    return isOnline ? 'ONLINE_WATER' : 'CARD_WATER';
+  }
+  return 'OTHER';
+}
+
+function computeHisabSummary(txns, failedOrderRefs) {
+  let cardRechargePaise = 0, cardRechargeCount = 0;
+  let cardWaterPaise = 0, cardWaterCount = 0;
+  let onlineWaterPaise = 0, onlineWaterCount = 0;
+  let refundedPaise = 0, refundedCount = 0;
+  let cashbackPaise = 0, cashbackCount = 0;
+
+  for (const t of txns) {
+    const amt = Math.abs(Number(t.amount_paise || 0));
+    const kind = classifyTxn(t, failedOrderRefs);
+    if (kind === 'RECHARGE') {
+      cardRechargePaise += amt;
+      cardRechargeCount++;
+    } else if (kind === 'CARD_WATER') {
+      cardWaterPaise += amt;
+      cardWaterCount++;
+    } else if (kind === 'ONLINE_WATER') {
+      onlineWaterPaise += amt;
+      onlineWaterCount++;
+    } else if (kind === 'REFUND') {
+      // Avoid double counting if both original order txn and explicit REF_ txn exist
+      if (t.type === 'REFUND' || !t.note?.includes('Cash Refund:')) {
+        refundedPaise += amt;
+        refundedCount++;
+      }
+    } else if (kind === 'CASHBACK') {
+      cashbackPaise += amt;
+      cashbackCount++;
+    }
+  }
+
+  const totalWaterPaise = cardWaterPaise + onlineWaterPaise;
+  const totalCashInPaise = cardRechargePaise + onlineWaterPaise;
+
+  return {
+    card_recharge_rs: (cardRechargePaise / 100).toFixed(2),
+    card_recharge_count: cardRechargeCount,
+    card_water_rs: (cardWaterPaise / 100).toFixed(2),
+    card_water_count: cardWaterCount,
+    online_water_rs: (onlineWaterPaise / 100).toFixed(2),
+    online_water_count: onlineWaterCount,
+    total_water_rs: (totalWaterPaise / 100).toFixed(2),
+    total_water_count: cardWaterCount + onlineWaterCount,
+    total_cash_in_rs: (totalCashInPaise / 100).toFixed(2),
+    refunded_rs: (refundedPaise / 100).toFixed(2),
+    refunded_count: refundedCount,
+    cashback_claimed_rs: (cashbackPaise / 100).toFixed(2),
+    cashback_claimed_count: cashbackCount
+  };
+}
+
+// ── GET transactions (all or filtered by date/month) ──
 app.get('/api/transactions', (req, res) => {
   const db = loadDB();
-  res.json({ success: true, data: db.transactions.slice(0, 100) });
+  const { date, month, limit } = req.query;
+  let list = db.transactions || [];
+  if (date) {
+    list = list.filter(t => parseISTDateKey(t.created_at) === date);
+  } else if (month) {
+    list = list.filter(t => parseISTDateKey(t.created_at).startsWith(month));
+  } else {
+    const maxLen = Math.min(1000, Math.max(50, parseInt(limit || '300', 10) || 300));
+    list = list.slice(0, maxLen);
+  }
+  res.json({ success: true, data: list });
 });
 
 app.get('/api/transactions/:customer_id', (req, res) => {
@@ -2240,11 +2365,19 @@ app.get('/api/transactions/:customer_id', (req, res) => {
   res.json({ success: true, data });
 });
 
-// ── GET dashboard stats ──
+// ── GET dashboard stats (Exact Today & Month Accounting) ──
 app.get('/api/stats', (req, res) => {
   const db = loadDB();
-  const today = new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
-  const todayTxns = db.transactions.filter(t => t.created_at.startsWith(today.split('/').reverse().join('-')) || t.created_at.includes(today));
+  const todayStr = getCurrentISTDateStr();       // YYYY-MM-DD
+  const monthStr = todayStr.substring(0, 7);     // YYYY-MM
+  const failedOrderRefs = getFailedOrderRefs(db);
+  const allTxns = db.transactions || [];
+
+  const todayTxns = allTxns.filter(t => parseISTDateKey(t.created_at) === todayStr);
+  const monthTxns = allTxns.filter(t => parseISTDateKey(t.created_at).startsWith(monthStr));
+
+  const todaySummary = computeHisabSummary(todayTxns, failedOrderRefs);
+  const monthSummary = computeHisabSummary(monthTxns, failedOrderRefs);
 
   res.json({
     success: true,
@@ -2253,10 +2386,80 @@ app.get('/api/stats', (req, res) => {
       active_cards:    db.customers.filter(c => c.status === 'active' && c.card_uid).length,
       blocked_cards:   db.customers.filter(c => c.status === 'blocked').length,
       total_balance_rs: (Object.values(db.wallets).reduce((a, b) => a + b, 0) / 100).toFixed(2),
-      today_recharge_rs: (db.transactions.filter(t => t.type === 'RECHARGE').slice(0, 20).reduce((s, t) => s + t.amount_paise, 0) / 100).toFixed(2),
-      today_dispense_rs: (db.transactions.filter(t => t.type === 'DISPENSE').slice(0, 20).reduce((s, t) => s + t.amount_paise, 0) / 100).toFixed(2),
+      today_recharge_rs: todaySummary.card_recharge_rs,
+      today_dispense_rs: todaySummary.total_water_rs,
+      today_date: todayStr,
+      current_month: monthStr,
+      today: todaySummary,
+      month: monthSummary,
       price_per_litre_rs: (db.price.paise_per_litre / 100).toFixed(2)
     }
+  });
+});
+
+// ── GET Detailed Hisab-Kitab (Any Date, Month, Range + Daily & Monthly Register) ──
+app.get('/api/hisab', (req, res) => {
+  const db = loadDB();
+  const { date, month, from, to } = req.query;
+  const failedOrderRefs = getFailedOrderRefs(db);
+  const allTxns = db.transactions || [];
+
+  let filteredTxns = allTxns;
+  let periodLabel = 'All Time';
+  if (date) {
+    filteredTxns = allTxns.filter(t => parseISTDateKey(t.created_at) === date);
+    periodLabel = date;
+  } else if (month) {
+    filteredTxns = allTxns.filter(t => parseISTDateKey(t.created_at).startsWith(month));
+    periodLabel = month;
+  } else if (from || to) {
+    filteredTxns = allTxns.filter(t => {
+      const k = parseISTDateKey(t.created_at);
+      if (!k) return false;
+      if (from && k < from) return false;
+      if (to && k > to) return false;
+      return true;
+    });
+    periodLabel = `${from || '...'} to ${to || '...'}`;
+  }
+
+  // Group into daily & monthly registers
+  const dailyMap = new Map();
+  const monthlyMap = new Map();
+  for (const t of allTxns) {
+    const dk = parseISTDateKey(t.created_at);
+    if (!dk) continue;
+    const mk = dk.substring(0, 7);
+    if (!dailyMap.has(dk)) dailyMap.set(dk, []);
+    dailyMap.get(dk).push(t);
+    if (!monthlyMap.has(mk)) monthlyMap.set(mk, []);
+    monthlyMap.get(mk).push(t);
+  }
+
+  const daily_history = Array.from(dailyMap.entries())
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 90)
+    .map(([dk, list]) => ({ date: dk, ...computeHisabSummary(list, failedOrderRefs) }));
+
+  const monthly_history = Array.from(monthlyMap.entries())
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 24)
+    .map(([mk, list]) => ({ month: mk, ...computeHisabSummary(list, failedOrderRefs) }));
+
+  const annotatedTxns = filteredTxns.slice(0, 500).map(t => ({
+    ...t,
+    hisab_category: classifyTxn(t, failedOrderRefs),
+    date_ist: parseISTDateKey(t.created_at)
+  }));
+
+  res.json({
+    success: true,
+    period: periodLabel,
+    today_date: getCurrentISTDateStr(),
+    summary: computeHisabSummary(filteredTxns, failedOrderRefs),
+    transactions: annotatedTxns,
+    daily_history,
+    monthly_history
   });
 });
 

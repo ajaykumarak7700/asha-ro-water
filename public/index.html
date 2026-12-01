@@ -255,6 +255,7 @@ input:focus,select:focus{border-color:var(--blue)}
     <!-- DASHBOARD -->
     <div class="page active" id="page-dashboard">
       <div class="stats-grid" id="statsGrid"></div>
+      <div id="monthlyHisabCard" style="margin-bottom:16px"></div>
 
       <!-- 🚰 TANK WATER LEVEL & REFILL WIDGET -->
       <div class="card" style="margin-bottom:16px;border:1.5px solid #0284c7;background:#f0f9ff">
@@ -486,12 +487,37 @@ input:focus,select:focus{border-color:var(--blue)}
       </div>
     </div>
 
-    <!-- TRANSACTIONS -->
+    <!-- TRANSACTIONS & HISAB-KITAB -->
     <div class="page" id="page-transactions">
+      <!-- Date / Month Hisab Filter Card -->
+      <div class="card" style="margin-bottom:14px;border:1.5px solid #0284c7;background:#f8fafc">
+        <div class="card-body" style="padding:14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <button class="btn btn-primary btn-sm" id="hisabBtnToday" onclick="setHisabPreset('today')">📅 Aaj Ka Hisab</button>
+              <button class="btn btn-light btn-sm" id="hisabBtnYesterday" onclick="setHisabPreset('yesterday')" style="border:1px solid #cbd5e1">📆 Kal Ka</button>
+              <button class="btn btn-light btn-sm" id="hisabBtnMonth" onclick="setHisabPreset('month')" style="border:1px solid #cbd5e1">🗓️ Poora Mahina</button>
+              <button class="btn btn-light btn-sm" id="hisabBtnAll" onclick="setHisabPreset('all')" style="border:1px solid #cbd5e1">🌐 All Time</button>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <label style="font-size:12px;font-weight:700;color:#334155">Tarikh Chunein:
+                <input type="date" id="hisabDateInput" onchange="onHisabDatePick(this.value)" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px">
+              </label>
+              <label style="font-size:12px;font-weight:700;color:#334155">Mahina Chunein:
+                <input type="month" id="hisabMonthInput" onchange="onHisabMonthPick(this.value)" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px">
+              </label>
+            </div>
+          </div>
+          <div id="hisabPeriodTitle" style="font-size:13px;font-weight:800;color:#0369a1;margin-bottom:8px">📊 Aaj Ka Hisab</div>
+          <div id="hisabSummaryStrip" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px"></div>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-hdr" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <button id="tabBtnAllTxns" class="btn btn-primary btn-sm" onclick="switchTxnTab('all')">📋 All Transactions</button>
+            <button id="tabBtnAllTxns" class="btn btn-primary btn-sm" onclick="switchTxnTab('all')">📋 Transactions List</button>
+            <button id="tabBtnRegister" class="btn btn-light btn-sm" onclick="switchTxnTab('register')" style="border:1px solid #cbd5e1">📅 Din & Mahina Register (Purana Hisab)</button>
             <button id="tabBtnFailedOrders" class="btn btn-light btn-sm" onclick="switchTxnTab('failed')" style="border:1px solid #cbd5e1">
               ⚠️ वॉटर नॉट डिस्पेंस्ड / रिफंड लॉग
               <span id="failedTabBadge" style="display:none;background:#dc2626;color:#fff;font-size:11px;padding:2px 7px;border-radius:12px;margin-left:4px"></span>
@@ -500,14 +526,27 @@ input:focus,select:focus{border-color:var(--blue)}
           <input class="search-bar" id="txnSearchInput" placeholder="🔍 Search..." oninput="filterTxns(this.value)">
         </div>
 
-        <!-- Tab 1: All Regular Transactions -->
+        <!-- Tab 1: Filtered Transactions -->
         <div id="txnTabContentAll" class="card-body" style="padding:0">
           <div class="tbl-wrap"><table><thead>
             <tr><th>#</th><th>Time</th><th>Customer</th><th>Type</th><th>Amount</th><th>Reference</th></tr>
           </thead><tbody id="txnBody"></tbody></table></div>
         </div>
 
-        <!-- Tab 2: Failed & Refunded Orders Log -->
+        <!-- Tab 2: Daily & Monthly Register -->
+        <div id="txnTabContentRegister" class="card-body" style="display:none;padding:16px">
+          <h4 style="margin:0 0 10px;color:#0f172a;font-size:14px">📆 Mahine-Wise Hisab (Monthly Register)</h4>
+          <div class="tbl-wrap" style="margin-bottom:20px"><table><thead>
+            <tr><th>Mahina</th><th>Card Recharge</th><th>Card Se Paani</th><th>Online QR Paani</th><th>Total Paani Sales</th><th>Refund / Expired</th><th>Action</th></tr>
+          </thead><tbody id="hisabMonthlyBody"></tbody></table></div>
+
+          <h4 style="margin:0 0 10px;color:#0f172a;font-size:14px">📅 Din-Wise Hisab (Daily Register — Kisi bhi purani tarikh par click karein)</h4>
+          <div class="tbl-wrap"><table><thead>
+            <tr><th>Tarikh</th><th>Card Recharge</th><th>Card Se Paani</th><th>Online QR Paani</th><th>Total Paani Sales</th><th>Refund / Expired</th><th>Action</th></tr>
+          </thead><tbody id="hisabDailyBody"></tbody></table></div>
+        </div>
+
+        <!-- Tab 3: Failed & Refunded Orders Log -->
         <div id="txnTabContentFailed" class="card-body" style="display:none;padding:0">
           <div style="background:#eff6ff;border-bottom:1px solid #bfdbfe;padding:12px 18px;font-size:12px;color:#1e40af">
             💡 <b>ज़रूरी जानकारी:</b> ऑनलाइन QR (PhonePe/GPay/Paytm) से पेमेंट करने पर पानी न निकले तो <b>बैंक खाते में ऑटो-रिफंड तुरंत 24h में हो जाता है</b>। कार्ड पेमेंट्स का बैलेंस मशीन तुरंत वापस कर देती है। इसलिए ग्राहक को अपनी जेब से कैश देने की बिल्कुल ज़रूरत नहीं है, जब तक कि ऑटो-रिफंड फेल न हुआ हो।
@@ -1499,17 +1538,69 @@ async function loadDiagnostics() {
 async function loadDashboard(){
   const [stats, txns] = await Promise.all([
     fetch('/api/stats').then(r=>r.json()),
-    fetch('/api/transactions').then(r=>r.json())
+    fetch('/api/transactions?limit=25').then(r=>r.json())
   ]);
   const d = stats.data;
+  const td = d.today || {};
+  const mo = d.month || {};
   document.getElementById('statsGrid').innerHTML = `
-    <div class="stat"><div class="icon">👥</div><div class="val">${d.total_customers}</div><div class="lbl">Total Customers</div></div>
-    <div class="stat"><div class="icon">💳</div><div class="val">${d.active_cards}</div><div class="lbl">Active Cards</div></div>
-    <div class="stat"><div class="icon">💰</div><div class="val">₹${d.total_balance_rs}</div><div class="lbl">Total Wallet Balance</div></div>
-    <div class="stat"><div class="icon">📈</div><div class="val">₹${d.today_recharge_rs}</div><div class="lbl">Aaj ka Recharge</div></div>
-    <div class="stat"><div class="icon">💧</div><div class="val">₹${d.today_dispense_rs}</div><div class="lbl">Aaj ka Paani Sales</div></div>
-    <div class="stat"><div class="icon">🚫</div><div class="val">${d.blocked_cards}</div><div class="lbl">Blocked Cards</div></div>
+    <div class="stat" style="border-left:4px solid #16a34a">
+      <div class="icon">💳</div>
+      <div class="val" style="color:#15803d">₹${td.card_recharge_rs || d.today_recharge_rs}</div>
+      <div class="lbl">Aaj Card Recharge (${td.card_recharge_count || 0})</div>
+    </div>
+    <div class="stat" style="border-left:4px solid #0284c7">
+      <div class="icon">🪪</div>
+      <div class="val" style="color:#0369a1">₹${td.card_water_rs || '0.00'}</div>
+      <div class="lbl">Aaj Card Se Paani (${td.card_water_count || 0})</div>
+    </div>
+    <div class="stat" style="border-left:4px solid #7c3aed">
+      <div class="icon">📱</div>
+      <div class="val" style="color:#6d28d9">₹${td.online_water_rs || '0.00'}</div>
+      <div class="lbl">Aaj Online QR Paani (${td.online_water_count || 0})</div>
+    </div>
+    <div class="stat" style="border-left:4px solid #0ea5e9">
+      <div class="icon">💧</div>
+      <div class="val">₹${td.total_water_rs || d.today_dispense_rs}</div>
+      <div class="lbl">Aaj Total Paani Sales</div>
+    </div>
+    <div class="stat">
+      <div class="icon">💰</div>
+      <div class="val">₹${d.total_balance_rs}</div>
+      <div class="lbl">Total Wallet Balance</div>
+    </div>
+    <div class="stat">
+      <div class="icon">👥</div>
+      <div class="val">${d.total_customers} <small style="font-size:13px;color:var(--muted)">(${d.active_cards} Cards)</small></div>
+      <div class="lbl">Customers | Blocked: ${d.blocked_cards}</div>
+    </div>
   `;
+
+  const moEl = document.getElementById('monthlyHisabCard');
+  if (moEl) {
+    moEl.innerHTML = `
+      <div class="card" style="border:1.5px solid #cbd5e1;background:linear-gradient(135deg,#f8fafc,#eff6ff)">
+        <div class="card-body" style="padding:14px 18px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+          <div>
+            <div style="font-size:12px;font-weight:800;color:#1e3a5f;margin-bottom:6px">
+              📆 POORA MAHINA (${d.current_month || ''}) KA HISAB — Exact Verified Sales
+            </div>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px">
+              <span>💳 Card Recharge: <b style="color:#15803d">₹${mo.card_recharge_rs || '0.00'}</b> (${mo.card_recharge_count || 0})</span>
+              <span>🪪 Card Se Paani: <b style="color:#0369a1">₹${mo.card_water_rs || '0.00'}</b> (${mo.card_water_count || 0})</span>
+              <span>📱 Online QR Paani: <b style="color:#6d28d9">₹${mo.online_water_rs || '0.00'}</b> (${mo.online_water_count || 0})</span>
+              <span>💧 Total Paani Sales: <b style="color:#0f172a">₹${mo.total_water_rs || '0.00'}</b></span>
+              <span>💵 Total Cash In (Recharge+QR): <b style="color:#059669">₹${mo.total_cash_in_rs || '0.00'}</b></span>
+            </div>
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="showPage('transactions', document.querySelector('.nav-item[onclick*=transactions]'))" style="font-weight:700">
+            📊 Purana Hisab / Register Dekhein
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   renderTxnRows(txns.data||[], 'dashTxnBody', true);
   checkExpiredOrdersAdmin();
 }
@@ -1603,48 +1694,191 @@ function filterCustomers(q){
   renderCustomers(f);renderCards(f);
 }
 
-// ── TRANSACTIONS ──
-async function loadTransactions(){
-  const res = await fetch('/api/transactions').then(r=>r.json());
-  allTxns = res.data||[];
+// ── TRANSACTIONS & HISAB-KITAB ──
+let currentHisabQuery = 'preset=today';
+
+function getISTTodayDateStr() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+function setHisabPreset(preset) {
+  const today = getISTTodayDateStr();
+  const dtInput = document.getElementById('hisabDateInput');
+  const moInput = document.getElementById('hisabMonthInput');
+  ['hisabBtnToday','hisabBtnYesterday','hisabBtnMonth','hisabBtnAll'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.className = 'btn btn-light btn-sm';
+  });
+
+  if (preset === 'today') {
+    if (document.getElementById('hisabBtnToday')) document.getElementById('hisabBtnToday').className = 'btn btn-primary btn-sm';
+    if (dtInput) dtInput.value = today;
+    if (moInput) moInput.value = '';
+    loadHisab(`date=${today}`, `📅 Aaj Ka Hisab (${today})`);
+  } else if (preset === 'yesterday') {
+    if (document.getElementById('hisabBtnYesterday')) document.getElementById('hisabBtnYesterday').className = 'btn btn-primary btn-sm';
+    const d = new Date(Date.now() - 86400000);
+    const yest = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    if (dtInput) dtInput.value = yest;
+    if (moInput) moInput.value = '';
+    loadHisab(`date=${yest}`, `📆 Kal Ka Hisab (${yest})`);
+  } else if (preset === 'month') {
+    if (document.getElementById('hisabBtnMonth')) document.getElementById('hisabBtnMonth').className = 'btn btn-primary btn-sm';
+    const m = today.substring(0, 7);
+    if (dtInput) dtInput.value = '';
+    if (moInput) moInput.value = m;
+    loadHisab(`month=${m}`, `🗓️ Poora Mahina (${m}) Ka Hisab`);
+  } else {
+    if (document.getElementById('hisabBtnAll')) document.getElementById('hisabBtnAll').className = 'btn btn-primary btn-sm';
+    if (dtInput) dtInput.value = '';
+    if (moInput) moInput.value = '';
+    loadHisab('', '🌐 All Time (Sabhi Purane Aur Naye Hisab)');
+  }
+}
+
+function onHisabDatePick(val) {
+  if (!val) return;
+  const moInput = document.getElementById('hisabMonthInput');
+  if (moInput) moInput.value = '';
+  ['hisabBtnToday','hisabBtnYesterday','hisabBtnMonth','hisabBtnAll'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.className = 'btn btn-light btn-sm';
+  });
+  switchTxnTab('all');
+  loadHisab(`date=${val}`, `📅 Tarikh ${val} Ka Hisab`);
+}
+
+function onHisabMonthPick(val) {
+  if (!val) return;
+  const dtInput = document.getElementById('hisabDateInput');
+  if (dtInput) dtInput.value = '';
+  ['hisabBtnToday','hisabBtnYesterday','hisabBtnMonth','hisabBtnAll'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.className = 'btn btn-light btn-sm';
+  });
+  switchTxnTab('all');
+  loadHisab(`month=${val}`, `🗓️ Mahina ${val} Ka Hisab`);
+}
+
+async function loadHisab(queryStr, titleText) {
+  currentHisabQuery = queryStr;
+  const url = queryStr ? `/api/hisab?${queryStr}` : '/api/hisab';
+  const res = await fetch(url).then(r => r.json());
+  if (!res || !res.success) return;
+
+  const s = res.summary || {};
+  const titleEl = document.getElementById('hisabPeriodTitle');
+  if (titleEl) titleEl.textContent = titleText || `📊 Hisab (${res.period})`;
+
+  const stripEl = document.getElementById('hisabSummaryStrip');
+  if (stripEl) {
+    stripEl.innerHTML = `
+      <div style="background:#fff;border:1.5px solid #bbf7d0;border-radius:10px;padding:10px 12px">
+        <div style="font-size:11px;font-weight:700;color:#166534">💳 CARD RECHARGE</div>
+        <div style="font-size:20px;font-weight:800;color:#15803d">₹${s.card_recharge_rs || '0.00'}</div>
+        <div style="font-size:11px;color:#64748b">${s.card_recharge_count || 0} recharges</div>
+      </div>
+      <div style="background:#fff;border:1.5px solid #bae6fd;border-radius:10px;padding:10px 12px">
+        <div style="font-size:11px;font-weight:700;color:#0369a1">🪪 CARD SE PAANI BIKA</div>
+        <div style="font-size:20px;font-weight:800;color:#0284c7">₹${s.card_water_rs || '0.00'}</div>
+        <div style="font-size:11px;color:#64748b">${s.card_water_count || 0} baar paani</div>
+      </div>
+      <div style="background:#fff;border:1.5px solid #ddd6fe;border-radius:10px;padding:10px 12px">
+        <div style="font-size:11px;font-weight:700;color:#5b21b6">📱 ONLINE QR SE PAANI</div>
+        <div style="font-size:20px;font-weight:800;color:#6d28d9">₹${s.online_water_rs || '0.00'}</div>
+        <div style="font-size:11px;color:#64748b">${s.online_water_count || 0} QR orders</div>
+      </div>
+      <div style="background:#fff;border:1.5px solid #93c5fd;border-radius:10px;padding:10px 12px">
+        <div style="font-size:11px;font-weight:700;color:#1e3a8a">💧 TOTAL PAANI SALES</div>
+        <div style="font-size:20px;font-weight:800;color:#1d4ed8">₹${s.total_water_rs || '0.00'}</div>
+        <div style="font-size:11px;color:#64748b">Cash In: ₹${s.total_cash_in_rs || '0.00'}${Number(s.refunded_rs) > 0 ? ` | Refund: ₹${s.refunded_rs}` : ''}</div>
+      </div>
+    `;
+  }
+
+  allTxns = res.transactions || [];
   renderTxnRows(allTxns, 'txnBody', false);
+
+  // Render Monthly & Daily Registers
+  const moBody = document.getElementById('hisabMonthlyBody');
+  if (moBody) {
+    moBody.innerHTML = (res.monthly_history || []).map(m => `
+      <tr>
+        <td><b>${m.month}</b></td>
+        <td style="color:#15803d;font-weight:700">₹${m.card_recharge_rs} <small style="color:var(--muted)">(${m.card_recharge_count})</small></td>
+        <td style="color:#0284c7;font-weight:700">₹${m.card_water_rs} <small style="color:var(--muted)">(${m.card_water_count})</small></td>
+        <td style="color:#6d28d9;font-weight:700">₹${m.online_water_rs} <small style="color:var(--muted)">(${m.online_water_count})</small></td>
+        <td style="font-weight:800">₹${m.total_water_rs}</td>
+        <td style="color:#b91c1c;font-size:12px">₹${m.refunded_rs} (${m.refunded_count})</td>
+        <td><button class="btn btn-primary btn-sm" onclick="onHisabMonthPick('${m.month}')">👁️ Dekhein</button></td>
+      </tr>
+    `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:12px">Koi data nahi</td></tr>';
+  }
+
+  const dyBody = document.getElementById('hisabDailyBody');
+  if (dyBody) {
+    dyBody.innerHTML = (res.daily_history || []).map(d => `
+      <tr>
+        <td><b>${d.date}</b></td>
+        <td style="color:#15803d;font-weight:700">₹${d.card_recharge_rs} <small style="color:var(--muted)">(${d.card_recharge_count})</small></td>
+        <td style="color:#0284c7;font-weight:700">₹${d.card_water_rs} <small style="color:var(--muted)">(${d.card_water_count})</small></td>
+        <td style="color:#6d28d9;font-weight:700">₹${d.online_water_rs} <small style="color:var(--muted)">(${d.online_water_count})</small></td>
+        <td style="font-weight:800">₹${d.total_water_rs}</td>
+        <td style="color:#b91c1c;font-size:12px">₹${d.refunded_rs} (${d.refunded_count})</td>
+        <td><button class="btn btn-primary btn-sm" onclick="onHisabDatePick('${d.date}')">👁️ Dekhein</button></td>
+      </tr>
+    `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:12px">Koi data nahi</td></tr>';
+  }
+}
+
+async function loadTransactions(){
+  setHisabPreset('today');
 }
 function renderTxnRows(list, targetId, short){
   const el = document.getElementById(targetId);
   if(!el)return;
-  el.innerHTML = list.slice(0,short?8:100).map((t,i)=>{
-    const isExpired = t.status === 'EXPIRED' || (t.note && t.note.includes('EXPIRED'));
-    const isRefund = t.type === 'REFUND' || t.status === 'AUTO_REFUNDED' || (t.note && (t.note.includes('AUTO-REFUNDED') || t.note.includes('रिफंड') || t.note.includes('REFUND')));
-    const isRecharge = t.type === 'RECHARGE' || t.type === 'CASHBACK';
+  el.innerHTML = list.slice(0,short?8:500).map((t,i)=>{
+    const noteStr = String(t.note || '');
+    const uidStr = String(t.card_uid || '').toUpperCase();
+    const isExpired = t.status === 'EXPIRED' || noteStr.includes('EXPIRED');
+    const isRefund = t.type === 'REFUND' || t.status === 'AUTO_REFUNDED' || t.status === 'FAILED_NO_WATER' || /AUTO-REFUND|Auto-Refund|Cash Refund|TANK KHALI|रिफंड|REFUND/i.test(noteStr);
+    const isRecharge = (t.type === 'RECHARGE' || t.type === 'CASHBACK') && !isRefund;
+    const isOnlineQr = t.type === 'DISPENSE' && (uidStr.includes('RAZORPAY') || uidStr.includes('CASHFREE') || uidStr.includes('UPI') || uidStr.includes('QR') || /Razorpay|Cashfree|QR Pay/i.test(noteStr));
 
     const typeBadge = isRefund
       ? `<span class="badge" style="background:#dbeafe;color:#1e40af;font-weight:800">💵 REFUND</span>`
       : (isExpired
           ? `<span class="badge" style="background:#fee2e2;color:#991b1b">❌ EXPIRED</span>`
-          : `<span class="badge badge-${(t.type||'').toLowerCase()}">${t.type}</span>`);
+          : (t.type === 'RECHARGE'
+              ? `<span class="badge badge-recharge">💳 CARD RECHARGE</span>`
+              : (t.type === 'CASHBACK'
+                  ? `<span class="badge" style="background:#fef3c7;color:#92400e">🎁 CASHBACK</span>`
+                  : (isOnlineQr
+                      ? `<span class="badge" style="background:#ede9fe;color:#5b21b6;font-weight:700">📱 ONLINE QR</span>`
+                      : `<span class="badge badge-dispense">🪪 CARD PAANI</span>`))));
 
-    const dateStr = t.created_at ? t.created_at.substring(0,16) : '-';
+    const dateStr = t.created_at || '-';
     const amtFormatted = (Math.abs(t.amount_paise||0)/100).toFixed(2);
 
     return `
-    <tr style="${isRefund ? 'background:#f0f9ff' : ''}">
+    <tr style="${isRefund || isExpired ? 'background:#f0f9ff;opacity:0.85' : ''}">
       <td>${i+1}</td>
       <td style="font-size:12px;color:var(--muted)">${dateStr}</td>
       <td><b>${t.customer_name||'-'}</b></td>
       ${!short?`<td>${typeBadge}</td>`:''}
       ${short?`<td><code>${t.card_uid||'-'}</code></td><td>${typeBadge}</td>`:''}
-      <td style="font-weight:700;color:${isRefund ? '#2563eb' : (isRecharge ? 'var(--green)' : 'var(--red)')}">
-        ${isRecharge || isRefund ? '+' : '-'}₹${amtFormatted}
-        ${isRefund ? '<br><small style="font-size:10px;color:#2563eb;font-weight:700">24h Bank CR</small>' : ''}
+      <td style="font-weight:700;color:${isRefund || isExpired ? '#2563eb' : (isRecharge ? 'var(--green)' : (isOnlineQr ? '#6d28d9' : '#0369a1'))}">
+        ${isRecharge || isRefund ? '+' : ''}₹${amtFormatted}
+        ${isRefund ? '<br><small style="font-size:10px;color:#2563eb;font-weight:700">Refund/Cancel</small>' : ''}
       </td>
-      ${!short?`<td style="font-size:11.5px;color:${isRefund ? '#1e40af' : 'var(--muted)'}">${isRefund ? '<b>💳 ' + (t.note || '') + '</b>' : (t.payment_ref || t.note || '-')}</td>`:''}
-      ${short?`<td>${isRefund ? '<span style="color:#2563eb;font-weight:700;font-size:11px">24h CR</span>' : '-'}</td>`:''}
+      ${!short?`<td style="font-size:11.5px;color:${isRefund ? '#1e40af' : 'var(--muted)'}">${isRefund ? '<b>💳 ' + noteStr + '</b>' : (noteStr || t.payment_ref || '-')}</td>`:''}
+      ${short?`<td>${isRefund ? '<span style="color:#2563eb;font-weight:700;font-size:11px">Refund</span>' : (isOnlineQr ? 'QR' : (t.type==='RECHARGE'?'Recharge':'Card'))}</td>`:''}
     </tr>`;
-  }).join('') || '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--muted)">Koi transaction nahi</td></tr>';
+  }).join('') || '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--muted)">Is tarikh me koi transaction nahi</td></tr>';
 }
 
 function filterTxns(q){
-  const f = allTxns.filter(t=>(t.customer_name||'').toLowerCase().includes(q.toLowerCase())||(t.type||'').toLowerCase().includes(q.toLowerCase())||(t.card_uid||'').toLowerCase().includes(q.toLowerCase()));
+  const f = allTxns.filter(t=>(t.customer_name||'').toLowerCase().includes(q.toLowerCase())||(t.type||'').toLowerCase().includes(q.toLowerCase())||(t.card_uid||'').toLowerCase().includes(q.toLowerCase())||(t.note||'').toLowerCase().includes(q.toLowerCase()));
   renderTxnRows(f,'txnBody',false);
 }
 
@@ -2006,17 +2240,23 @@ let lastSeenExpiredCount = 0;
 
 function switchTxnTab(tab) {
   const isAll = (tab === 'all');
+  const isReg = (tab === 'register');
+  const isFail = (tab === 'failed');
   const allEl = document.getElementById('txnTabContentAll');
+  const regEl = document.getElementById('txnTabContentRegister');
   const failEl = document.getElementById('txnTabContentFailed');
   const btnAll = document.getElementById('tabBtnAllTxns');
+  const btnReg = document.getElementById('tabBtnRegister');
   const btnFail = document.getElementById('tabBtnFailedOrders');
 
   if (allEl) allEl.style.display = isAll ? 'block' : 'none';
-  if (failEl) failEl.style.display = isAll ? 'none' : 'block';
+  if (regEl) regEl.style.display = isReg ? 'block' : 'none';
+  if (failEl) failEl.style.display = isFail ? 'block' : 'none';
   if (btnAll) btnAll.className = isAll ? 'btn btn-primary btn-sm' : 'btn btn-light btn-sm';
-  if (btnFail) btnFail.className = isAll ? 'btn btn-light btn-sm' : 'btn btn-primary btn-sm';
+  if (btnReg) btnReg.className = isReg ? 'btn btn-primary btn-sm' : 'btn btn-light btn-sm';
+  if (btnFail) btnFail.className = isFail ? 'btn btn-primary btn-sm' : 'btn btn-light btn-sm';
 
-  if (!isAll) {
+  if (isFail) {
     loadFailedOrdersHistory();
   }
 }
