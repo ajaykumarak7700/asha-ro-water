@@ -1641,8 +1641,7 @@ app.post('/api/machine/toggle-status', (req, res) => {
 app.get('/api/machine/diagnostics', (req, res) => {
   const db = loadDB();
   const now = Date.now();
-  const onlineThresholdMs = machineDiagnostics.is_dispensing ? 120000 : 30000;
-  const isOnline = (now - machineDiagnostics.last_seen_ms) < onlineThresholdMs;
+  const isOnline = (now - machineDiagnostics.last_seen_ms) < 15000;
   const lastSeenSec = machineDiagnostics.last_seen_ms ? Math.round((now - machineDiagnostics.last_seen_ms) / 1000) : null;
   const cap = parseFloat(db.settings?.tank_capacity_litres || 1000);
   const cur = parseFloat(db.settings?.tank_current_litres !== undefined ? db.settings.tank_current_litres : 1000);
