@@ -8,6 +8,7 @@ const express = require('express');
 const cors    = require('cors');
 const path    = require('path');
 const fs      = require('fs');
+const https   = require('https');
 const crypto  = require('crypto');
 const QRCode  = require('qrcode');
 const { v4: uuidv4 } = require('uuid');
@@ -1158,8 +1159,107 @@ app.post('/api/razorpay/verify-payment', (req, res) => {
   }
 });
 
+const vpaNameCache = new Map();
+
+function validateRazorpayVpaName(vpa) {
+  return new Promise((resolve) => {
+    try {
+      const cleanVpa = String(vpa || '').trim().toLowerCase();
+      if (!cleanVpa || !cleanVpa.includes('@') || !RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
+        return resolve('');
+      }
+      if (vpaNameCache.has(cleanVpa)) {
+        return resolve(vpaNameCache.get(cleanVpa));
+      }
+
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(hardTimer);
+          resolve(val || '');
+        }
+      };
+
+      const hardTimer = setTimeout(() => done(''), 1600);
+      const bodyStr = JSON.stringify({ vpa: cleanVpa });
+      const auth = Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
+
+      const req = https.request({
+        hostname: 'api.razorpay.com',
+        path: '/v1/payments/validate/vpa',
+        method: 'POST',
+        timeout: 1500,
+        headers: {
+          'Authorization': `Basic ${auth}`,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(bodyStr)
+        }
+      }, (resp) => {
+        let data = '';
+        resp.on('data', (chunk) => { data += chunk; });
+        resp.on('end', () => {
+          try {
+            if (resp.statusCode === 200 && data) {
+              const json = JSON.parse(data);
+              const cname = (json && json.success && typeof json.customer_name === 'string') ? json.customer_name.trim() : '';
+              if (cname) {
+                if (vpaNameCache.size > 1000) vpaNameCache.clear();
+                vpaNameCache.set(cleanVpa, cname);
+              }
+              return done(cname);
+            }
+          } catch (e) {}
+          done('');
+        });
+      });
+
+      req.on('timeout', () => { try { req.destroy(); } catch (e) {} done(''); });
+      req.on('error', () => done(''));
+      req.write(bodyStr);
+      req.end();
+    } catch (e) {
+      resolve('');
+    }
+  });
+}
+
+async function resolveRazorpayBuyerName(payment, db) {
+  const buyerPhone = String(payment.contact || payment.notes?.phone || '').trim();
+  const vpa = String(payment.vpa || payment.upi?.vpa || '').trim();
+  const notesName = String(payment.notes?.customer_name || payment.notes?.name || '').trim();
+
+  if (notesName && notesName !== 'Razorpay User') {
+    return { buyerName: notesName.slice(0, 40), buyerPhone, vpa };
+  }
+
+  // 1. Try Razorpay Validate VPA API for real Bank Account Holder Name (1.5s safe timeout)
+  if (vpa) {
+    const vpaOwnerName = await validateRazorpayVpaName(vpa);
+    if (vpaOwnerName) {
+      return { buyerName: vpaOwnerName.slice(0, 40), buyerPhone, vpa };
+    }
+  }
+
+  // 2. Fallback: match phone or 10-digit VPA prefix against registered customers
+  const phoneDigits = buyerPhone.replace(/\D/g, '').slice(-10);
+  const vpaPhoneMatch = vpa.match(/^(\d{10})@/);
+  const lookupDigits = phoneDigits || (vpaPhoneMatch ? vpaPhoneMatch[1] : '');
+  if (lookupDigits && db && Array.isArray(db.customers)) {
+    const cust = db.customers.find(c => c.phone && c.phone.replace(/\D/g, '').slice(-10) === lookupDigits);
+    if (cust && cust.name) {
+      return { buyerName: String(cust.name).slice(0, 40), buyerPhone, vpa };
+    }
+  }
+
+  // 3. Fallback: show actual UPI VPA or phone instead of generic 'Razorpay User'
+  if (vpa) return { buyerName: vpa.slice(0, 40), buyerPhone, vpa };
+  if (buyerPhone) return { buyerName: `User (${buyerPhone})`.slice(0, 40), buyerPhone, vpa };
+  return { buyerName: 'Razorpay User', buyerPhone, vpa };
+}
+
 // ── Razorpay Webhook (Direct Cloud Capture for Razorpay QR & Payments) ──
-app.post('/api/razorpay/webhook', (req, res) => {
+app.post('/api/razorpay/webhook', async (req, res) => {
   try {
     const event = req.body.event;
     console.log(`🔔 Razorpay Webhook Event: ${event}`);
@@ -1168,13 +1268,10 @@ app.post('/api/razorpay/webhook', (req, res) => {
       const payment = req.body.payload?.payment?.entity || {};
       const amount_rs = (payment.amount || 0) / 100.0;
       const payment_id = payment.id || ('RZP_' + Date.now());
-      const buyerPhone = payment.contact || payment.notes?.phone || '';
-      let buyerName = payment.notes?.customer_name || payment.notes?.name || 'Razorpay User';
-      if (buyerPhone && buyerName === 'Razorpay User') {
-        buyerName = `User (${buyerPhone})`;
-      }
+      const rawPhone = payment.contact || payment.notes?.phone || '';
+      const rawVpa = payment.vpa || payment.upi?.vpa || '';
 
-      console.log(`🔔 Razorpay Webhook received: ₹${amount_rs} (Pay ID: ${payment_id}, Phone: ${buyerPhone})`);
+      console.log(`🔔 Razorpay Webhook received: ₹${amount_rs} (Pay ID: ${payment_id}, Phone: ${rawPhone}, VPA: ${rawVpa})`);
 
       if (amount_rs > 0) {
         const db = loadDB();
@@ -1209,6 +1306,7 @@ app.post('/api/razorpay/webhook', (req, res) => {
         }
 
         if (!db.pending_orders.find(o => o.payment_id === payment_id)) {
+          const { buyerName, buyerPhone, vpa } = await resolveRazorpayBuyerName(payment, db);
           const litres = getLitresForAmount(amount_rs, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
 
           const orderId = 'RZ_' + payment_id.slice(-8);
@@ -1218,12 +1316,14 @@ app.post('/api/razorpay/webhook', (req, res) => {
             litres: litres,
             customer_name: buyerName,
             customer_phone: buyerPhone,
+            customer_vpa: vpa,
             payment_id: payment_id,
             status: 'pending',
             created_at: nowIST(),
             created_at_ms: Date.now()
           });
 
+          const vpaNote = vpa ? ` (${vpa})` : '';
           const phoneNote = buyerPhone ? ` (Mob: ${buyerPhone})` : '';
           db.transactions.unshift({
             id: orderId,
@@ -1233,13 +1333,13 @@ app.post('/api/razorpay/webhook', (req, res) => {
             card_uid: 'RAZORPAY_QR',
             type: 'DISPENSE',
             amount_paise: Math.round(amount_rs * 100),
-            note: `Razorpay UPI: ₹${amount_rs} -> ${litres}L Water${phoneNote}`,
+            note: `Razorpay UPI: ₹${amount_rs} -> ${litres}L Water${vpaNote}${phoneNote}`,
             payment_ref: payment_id,
             created_at: nowIST()
           });
 
           saveDB(db);
-          console.log(`🚰 Razorpay Webhook: Enqueued ${litres}L dispense for machine!`);
+          console.log(`🚰 Razorpay Webhook: Enqueued ${litres}L dispense for ${buyerName} (${vpa || 'no-vpa'})!`);
         }
       }
     }
