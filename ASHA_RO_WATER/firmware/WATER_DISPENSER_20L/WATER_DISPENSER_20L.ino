@@ -1194,6 +1194,36 @@ void networkTask(void *pvParameters) {
   }
 }
 
+bool postQrCompletePayload(const String& payload) {
+  if (WiFi.status() != WL_CONNECTED || !lockNet(4500)) return false;
+  HTTPClient compHttp;
+  beginHttp(compHttp, "/api/machine/complete");
+  compHttp.addHeader("Content-Type", "application/json");
+  compHttp.setTimeout(4000);
+  int code = compHttp.POST(payload);
+  compHttp.end();
+  unlockNet();
+  return (code == 200 || code == 404);
+}
+
+void saveAndSendQrComplete(const String& orderId, float actualLitres, const String& status, const String& reason = "") {
+  JsonDocument doc;
+  doc["order_id"] = orderId;
+  doc["actual_litres"] = actualLitres;
+  doc["status"] = status;
+  if (reason.length() > 0) doc["reason"] = reason;
+  String payload;
+  serializeJson(doc, payload);
+
+  // Persist to flash first so even a power glitch/reboot never loses tank or order completion
+  prefs.putString("qr_comp_json", payload);
+  if (postQrCompletePayload(payload)) {
+    prefs.putString("qr_comp_json", "");
+  } else {
+    forceSyncNow = true;
+  }
+}
+
 void executeQrOrderCore1() {
   if (!incomingQrOrder.hasOrder || isDispensing) return;
 
@@ -1210,23 +1240,7 @@ void executeQrOrderCore1() {
   if (tankWaterRemaining <= 2.0) {
     showScreen("TANKI KHALI HAI!", "Pani Uplabdh Nahi", "Paisa Auto-Refund", "24h me wapas");
     beep(3, 200, 600);
-    if (lockNet(4000)) {
-      HTTPClient compHttp;
-      beginHttp(compHttp, "/api/machine/complete");
-      compHttp.addHeader("Content-Type", "application/json");
-      compHttp.setTimeout(3500);
-
-      JsonDocument failDoc;
-      failDoc["order_id"] = orderId;
-      failDoc["actual_litres"] = 0.0;
-      failDoc["status"] = "failed_no_water";
-      failDoc["reason"] = "Tank Khali";
-      String failPayload;
-      serializeJson(failDoc, failPayload);
-      compHttp.POST(failPayload);
-      compHttp.end();
-      unlockNet();
-    }
+    saveAndSendQrComplete(orderId, 0.0, "failed_no_water", "Tank Khali");
     delay(2000);
     incomingQrOrder.hasOrder = false;
     return;
@@ -1234,23 +1248,7 @@ void executeQrOrderCore1() {
 
   if (!autoModeEnabled) {
     if (!waitForStartButton(buyerName, orderLitres)) {
-      if (lockNet(4000)) {
-        HTTPClient cancelHttp;
-        beginHttp(cancelHttp, "/api/machine/complete");
-        cancelHttp.addHeader("Content-Type", "application/json");
-        cancelHttp.setTimeout(3500);
-
-        JsonDocument cancelDoc;
-        cancelDoc["order_id"] = orderId;
-        cancelDoc["actual_litres"] = 0.0;
-        cancelDoc["status"] = "cancelled_user";
-        cancelDoc["reason"] = "Jar Nahi Lagaya / Cancelled";
-        String cancelPayload;
-        serializeJson(cancelDoc, cancelPayload);
-        cancelHttp.POST(cancelPayload);
-        cancelHttp.end();
-        unlockNet();
-      }
+      saveAndSendQrComplete(orderId, 0.0, "cancelled_user", "Jar Nahi Lagaya / Cancelled");
       incomingQrOrder.hasOrder = false;
       return;
     }
@@ -1261,23 +1259,8 @@ void executeQrOrderCore1() {
   }
 
   float dispensed = dispenseWater(buyerName, orderLitres);
-
-  if (lockNet(4500)) {
-    HTTPClient compHttp;
-    beginHttp(compHttp, "/api/machine/complete");
-    compHttp.addHeader("Content-Type", "application/json");
-    compHttp.setTimeout(4000);
-
-    JsonDocument completeDoc;
-    completeDoc["order_id"] = orderId;
-    completeDoc["actual_litres"] = dispensed;
-    completeDoc["status"] = (dispensed >= (orderLitres * 0.5)) ? "completed" : "failed_no_water";
-    String compPayload;
-    serializeJson(completeDoc, compPayload);
-    compHttp.POST(compPayload);
-    compHttp.end();
-    unlockNet();
-  }
+  String compStatus = (dispensed >= (orderLitres * 0.5)) ? "completed" : "failed_no_water";
+  saveAndSendQrComplete(orderId, dispensed, compStatus);
 
   rfid.PCD_Init();
   rfid.PCD_SetAntennaGain(MFRC522::RxGain_max);
@@ -1499,6 +1482,15 @@ void handleCardScanned(String uid, float preselectedLitres) {
 // =================================================================
 void syncCardsAndOfflineQueue() {
   if (WiFi.status() != WL_CONNECTED || isDispensing) return;
+
+  // 0. Flush any pending QR completion report (guarantees tank deduction even after reboot!)
+  String pendingQrJson = prefs.getString("qr_comp_json", "");
+  if (pendingQrJson.length() > 5) {
+    if (postQrCompletePayload(pendingQrJson)) {
+      prefs.putString("qr_comp_json", "");
+      Serial.println("[SYNC] Pending QR complete report flushed!");
+    }
+  }
 
   // 1. Upload pending/offline dispenses FIRST
   int offCount = prefs.getInt("off_count", 0);
