@@ -345,6 +345,10 @@ function deduplicateOrdersAndTxns(db) {
   const orderByPayId = new Map();
   const orderByRefundId = new Map();
   for (const o of (db.pending_orders || [])) {
+    if (o.refund_id && (o.status === 'expired' || o.status === 'failed_no_water' || o.status === 'cancelled_user' || o.status === 'pending')) {
+      o.status = 'auto_refunded';
+      changed = true;
+    }
     if (o.payment_id) orderByPayId.set(o.payment_id, o);
     if (o.refund_id) orderByRefundId.set(o.refund_id, o);
   }
@@ -2012,7 +2016,7 @@ app.get('/api/admin/expired-orders', (req, res) => {
       if (includeAll) {
         return o.status === 'expired' || o.status === 'failed_no_water' || o.status === 'cancelled_user' || o.status === 'auto_refunded' || o.status === 'refunded_cash';
       }
-      if (o.status === 'auto_refunded' || o.status === 'refunded_cash' || o.status === 'completed' || o.status === 'dismissed') {
+      if (o.status === 'auto_refunded' || o.status === 'refunded_cash' || o.status === 'completed' || o.status === 'dismissed' || Boolean(o.refund_id)) {
         return false;
       }
       return (o.status === 'expired' || o.status === 'failed_no_water' || o.status === 'cancelled_user');
@@ -2132,13 +2136,15 @@ app.post('/api/machine/complete', (req, res) => {
     order.actual_dispensed_litres = isNaN(actL) ? 0 : actL;
 
     if (status === 'cancelled_user' || status === 'timeout_no_jar') {
-      order.status = 'cancelled_user';
+      if (order.status !== 'auto_refunded' && !order.refund_id) {
+        order.status = 'cancelled_user';
+      }
       order.failed_at = nowIST();
       order.failure_reason = reason || (status === 'cancelled_user' ? 'Customer Cancel Button Pressed' : 'Jar not placed / Start button timeout');
       console.log(`🛑 Order ${order_id} CANCELLED by user or button timeout! Triggering auto-refund.`);
 
       const autoRefundEnabled = db.settings?.auto_refund_upi !== false;
-      if (autoRefundEnabled && order.payment_id && order.payment_id.startsWith('pay_')) {
+      if (autoRefundEnabled && !order.refund_id && order.payment_id && order.payment_id.startsWith('pay_')) {
         const amtPaise = Math.round((order.amount_rs || 20) * 100);
         triggerRazorpayRefund(order.payment_id, amtPaise, 'User Cancelled / Button Timeout')
           .then(ref => {
@@ -2155,14 +2161,16 @@ app.post('/api/machine/complete', (req, res) => {
         txn.status = 'CANCELLED';
       }
     } else if (status === 'failed_no_water' || (actL < (order.litres * 0.5) && order.litres >= 1)) {
-      order.status = 'failed_no_water';
+      if (order.status !== 'auto_refunded' && !order.refund_id) {
+        order.status = 'failed_no_water';
+      }
       order.failed_at = nowIST();
       order.failure_reason = reason || 'Tank khali / Motor error (Dry-run stopped)';
       console.log(`🚨 Machine reported NO WATER for Order ${order_id}! Motor stopped to protect pump. (Actual: ${order.actual_dispensed_litres}L)`);
 
       // 💳 AUTO-REFUND VIA RAZORPAY IF ONLINE QR
       const autoRefundEnabled = db.settings?.auto_refund_upi !== false;
-      if (autoRefundEnabled && order.payment_id && order.payment_id.startsWith('pay_')) {
+      if (autoRefundEnabled && !order.refund_id && order.payment_id && order.payment_id.startsWith('pay_')) {
         const amtPaise = Math.round((order.amount_rs || 20) * 100);
         triggerRazorpayRefund(order.payment_id, amtPaise, 'Tank Empty / Dry-run No Flow')
           .then(ref => {

@@ -356,7 +356,7 @@ input:focus,select:focus{border-color:var(--blue)}
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <button class="btn btn-primary btn-sm" onclick="showPage('transactions'); switchTxnTab('failed')" style="font-size:12px;padding:5px 12px">📋 आर्डर देखें व हल करें</button>
-            <button class="btn btn-light btn-sm" onclick="document.getElementById('expiredOrdersCard').style.display='none'" style="color:#64748b" title="Hide">✕</button>
+            <button class="btn btn-light btn-sm" onclick="hideExpiredBanner()" style="color:#64748b" title="Hide">✕</button>
           </div>
         </div>
       </div>
@@ -2312,6 +2312,15 @@ async function loadFailedOrdersHistory() {
   }
 }
 
+let currentUnresolvedIds = [];
+const snoozedExpiredIds = new Set();
+
+function hideExpiredBanner() {
+  currentUnresolvedIds.forEach(id => snoozedExpiredIds.add(id));
+  const alertCard = document.getElementById('expiredOrdersCard');
+  if (alertCard) alertCard.style.display = 'none';
+}
+
 async function checkExpiredOrdersAdmin() {
   if (!getAdminToken()) return;
   try {
@@ -2321,13 +2330,16 @@ async function checkExpiredOrdersAdmin() {
     const tabBadge = document.getElementById('failedTabBadge');
 
     if (res.success && res.orders && res.orders.length > 0) {
-      if (alertCard) alertCard.style.display = 'block';
+      currentUnresolvedIds = res.orders.map(o => o.id);
+      const visibleOrders = res.orders.filter(o => !snoozedExpiredIds.has(o.id));
+      if (alertCard) alertCard.style.display = visibleOrders.length > 0 ? 'block' : 'none';
       if (badge) badge.textContent = res.orders.length + ' अनसुलझा आर्डर (Action Required)';
       if (tabBadge) {
         tabBadge.style.display = 'inline-block';
         tabBadge.textContent = res.orders.length;
       }
     } else {
+      currentUnresolvedIds = [];
       if (alertCard) alertCard.style.display = 'none';
       if (tabBadge) tabBadge.style.display = 'none';
       lastSeenExpiredCount = 0;
@@ -2348,8 +2360,7 @@ async function handleResolveOrder(orderId, action, amount, litres) {
       }).then(r => r.json());
       if (res.success) {
         alert(res.message);
-        checkExpiredOrdersAdmin();
-        loadDashboard();
+        await Promise.all([checkExpiredOrdersAdmin(), loadFailedOrdersHistory(), loadDashboard()]);
       } else {
         alert('Error: ' + res.message);
       }
@@ -2366,7 +2377,7 @@ async function handleResolveOrder(orderId, action, amount, litres) {
       }).then(r => r.json());
       if (res.success) {
         alert(res.message);
-        checkExpiredOrdersAdmin();
+        await Promise.all([checkExpiredOrdersAdmin(), loadFailedOrdersHistory()]);
       } else {
         alert('Error: ' + res.message);
       }
@@ -2376,13 +2387,20 @@ async function handleResolveOrder(orderId, action, amount, litres) {
   } else if (action === 'dismiss') {
     if (!confirm('क्या आप इस आर्डर को हटाना चाहते हैं?')) return;
     try {
-      await fetch('/api/admin/resolve-order', {
+      const res = await fetch('/api/admin/resolve-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ order_id: orderId, action: 'dismiss' })
-      });
-      checkExpiredOrdersAdmin();
-    } catch(e) {}
+      }).then(r => r.json());
+      if (res.success) {
+        snoozedExpiredIds.add(orderId);
+        await Promise.all([checkExpiredOrdersAdmin(), loadFailedOrdersHistory(), loadDashboard()]);
+      } else {
+        alert('Error: ' + (res.message || 'Dismiss failed'));
+      }
+    } catch(e) {
+      alert('Network Error: ' + e.message);
+    }
   }
 }
 
