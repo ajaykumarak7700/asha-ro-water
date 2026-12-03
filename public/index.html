@@ -1867,12 +1867,12 @@ function renderTxnRows(list, targetId, short){
       <td><b>${t.customer_name||'-'}</b></td>
       ${!short?`<td>${typeBadge}</td>`:''}
       ${short?`<td><code>${t.card_uid||'-'}</code></td><td>${typeBadge}</td>`:''}
-      <td style="font-weight:700;color:${isRefund || isExpired ? '#2563eb' : (isRecharge ? 'var(--green)' : (isOnlineQr ? '#6d28d9' : '#0369a1'))}">
+      <td style="font-weight:700;color:${isRefund ? '#2563eb' : (isExpired ? '#991b1b' : (isRecharge ? 'var(--green)' : (isOnlineQr ? '#6d28d9' : '#0369a1')))}">
         ${isRecharge || isRefund ? '+' : ''}₹${amtFormatted}
-        ${isRefund ? '<br><small style="font-size:10px;color:#2563eb;font-weight:700">Refund/Cancel</small>' : ''}
+        ${isRefund ? '<br><small style="font-size:10px;color:#2563eb;font-weight:700">Refund/Cancel</small>' : (isExpired ? '<br><small style="font-size:10px;color:#991b1b;font-weight:700">Expired (No Water)</small>' : '')}
       </td>
-      ${!short?`<td style="font-size:11.5px;color:${isRefund ? '#1e40af' : 'var(--muted)'}">${isRefund ? '<b>💳 ' + noteStr + '</b>' : (noteStr || t.payment_ref || '-')}</td>`:''}
-      ${short?`<td>${isRefund ? '<span style="color:#2563eb;font-weight:700;font-size:11px">Refund</span>' : (isOnlineQr ? 'QR' : (t.type==='RECHARGE'?'Recharge':'Card'))}</td>`:''}
+      ${!short?`<td style="font-size:11.5px;color:${isRefund ? '#1e40af' : (isExpired ? '#991b1b' : 'var(--muted)')}">${isRefund ? '<b>💳 ' + noteStr + '</b>' : (noteStr || t.payment_ref || '-')}</td>`:''}
+      ${short?`<td>${isRefund ? '<span style="color:#2563eb;font-weight:700;font-size:11px">Refund</span>' : (isExpired ? '<span style="color:#991b1b;font-weight:700;font-size:11px">Expired</span>' : (t.type === 'CASHBACK' ? 'Cashback' : (isOnlineQr ? 'QR' : (t.type==='RECHARGE'?'Recharge':'Card'))))}</td>`:''}
     </tr>`;
   }).join('') || '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--muted)">Is tarikh me koi transaction nahi</td></tr>';
 }

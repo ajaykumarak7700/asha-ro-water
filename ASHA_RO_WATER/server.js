@@ -282,6 +282,186 @@ function loadDiskDB() {
 
 
 let lastCloudSyncTime = 0;
+const processingPaymentIds = new Set();
+
+function cleanRepeatedTxnNotePrefixes(note) {
+  let s = String(note || '');
+  s = s.replace(/(?:\[EXPIRED - Water Not Dispensed\]\s*)+/g, '[EXPIRED - Water Not Dispensed] ');
+  s = s.replace(/(?:\[TANK KHALI \/ MOTOR ERROR - Water Not Dispensed\]\s*)+/g, '[TANK KHALI / MOTOR ERROR - Water Not Dispensed] ');
+  s = s.replace(/(?:\[CANCELLED - Water Not Dispensed\]\s*)+/g, '[CANCELLED - Water Not Dispensed] ');
+  s = s.replace(/(?:\[AUTO-REFUNDED: 24H Bank Credit\]\s*)+/g, '[AUTO-REFUNDED: 24H Bank Credit] ');
+  return s;
+}
+
+function deduplicateOrdersAndTxns(db) {
+  if (!db) return false;
+  let changed = false;
+
+  const ORDER_STATUS_PRIORITY = {
+    completed: 9,
+    auto_refunded: 8,
+    refunded_cash: 7,
+    failed_no_water: 6,
+    cancelled_user: 5,
+    in_progress: 4,
+    pending: 3,
+    expired: 2,
+    dismissed: 1
+  };
+
+  // 1. Deduplicate pending_orders by payment_id (keeping best status)
+  if (Array.isArray(db.pending_orders) && db.pending_orders.length > 0) {
+    const bestByPayId = new Map();
+    for (const o of db.pending_orders) {
+      if (!o || !o.payment_id) continue;
+      const curBest = bestByPayId.get(o.payment_id);
+      const oPrio = ORDER_STATUS_PRIORITY[o.status] || 0;
+      const bestPrio = curBest ? (ORDER_STATUS_PRIORITY[curBest.status] || 0) : -1;
+      if (!curBest || oPrio > bestPrio) {
+        bestByPayId.set(o.payment_id, o);
+      }
+    }
+    const seenPayIds = new Set();
+    const cleanedOrders = [];
+    for (const o of db.pending_orders) {
+      if (!o) { changed = true; continue; }
+      if (!o.payment_id) {
+        cleanedOrders.push(o);
+        continue;
+      }
+      if (seenPayIds.has(o.payment_id)) {
+        changed = true;
+        continue;
+      }
+      seenPayIds.add(o.payment_id);
+      const best = bestByPayId.get(o.payment_id);
+      if (best !== o) changed = true;
+      cleanedOrders.push(best);
+    }
+    if (cleanedOrders.length !== db.pending_orders.length) changed = true;
+    db.pending_orders = cleanedOrders;
+  }
+
+  const orderByPayId = new Map();
+  const orderByRefundId = new Map();
+  for (const o of (db.pending_orders || [])) {
+    if (o.payment_id) orderByPayId.set(o.payment_id, o);
+    if (o.refund_id) orderByRefundId.set(o.refund_id, o);
+  }
+
+  // Build customer phone lookup for VPA prefix name resolution (e.g. 7700828989pnb@ybl -> customer name)
+  const customerByPhone = new Map();
+  for (const c of (db.customers || [])) {
+    const digits = String(c.phone || '').replace(/\D/g, '').slice(-10);
+    if (digits.length === 10 && c.name) customerByPhone.set(digits, String(c.name).slice(0, 40));
+  }
+
+  // 2. Deduplicate transactions & clean repeated note prefixes
+  if (Array.isArray(db.transactions) && db.transactions.length > 0) {
+    const seenMainRefs = new Set();
+    const seenRefundRefs = new Set();
+    const cleanedTxns = [];
+
+    for (const t of db.transactions) {
+      if (!t) { changed = true; continue; }
+
+      const origNote = t.note;
+      const cleanedNote = cleanRepeatedTxnNotePrefixes(origNote);
+      if (cleanedNote !== origNote) {
+        t.note = cleanedNote;
+        changed = true;
+      }
+
+      // Match 10-digit VPA / phone to registered customer name if currently showing raw VPA
+      if (t.customer_name && /^\d{10}[a-z0-9._-]*@/i.test(String(t.customer_name))) {
+        const m = String(t.customer_name).match(/^(\d{10})/);
+        if (m && customerByPhone.has(m[1])) {
+          t.customer_name = customerByPhone.get(m[1]);
+          changed = true;
+        }
+      }
+
+      const isExplicitRefund = (t.type === 'REFUND' || String(t.id || '').startsWith('RFND_') || String(t.id || '').startsWith('REF_'));
+      if (isExplicitRefund) {
+        if (!t.order_id && t.payment_ref && orderByRefundId.has(t.payment_ref)) {
+          t.order_id = orderByRefundId.get(t.payment_ref).id;
+          changed = true;
+        }
+        const rfKey = String(t.payment_ref || t.order_id || t.id);
+        if (seenRefundRefs.has(rfKey)) {
+          changed = true;
+          continue;
+        }
+        seenRefundRefs.add(rfKey);
+        cleanedTxns.push(t);
+        continue;
+      }
+
+      if (t.payment_ref && (t.type === 'DISPENSE' || t.type === 'RECHARGE')) {
+        const mainKey = `${t.type}:${t.payment_ref}`;
+        if (seenMainRefs.has(mainKey)) {
+          changed = true;
+          continue;
+        }
+        seenMainRefs.add(mainKey);
+
+        // Sync transaction status/note cleanly with kept order status
+        const o = orderByPayId.get(t.payment_ref);
+        if (o && t.type === 'DISPENSE') {
+          const baseNote = String(t.note || '')
+            .replace(/\[AUTO-REFUNDED:[^\]]*\]\s*/g, '')
+            .replace(/\[EXPIRED[^\]]*\]\s*/g, '')
+            .replace(/\[TANK KHALI[^\]]*\]\s*/g, '')
+            .replace(/\[CANCELLED[^\]]*\]\s*/g, '');
+          if (o.status === 'completed') {
+            if (t.status || baseNote !== t.note) {
+              delete t.status;
+              t.note = baseNote;
+              changed = true;
+            }
+          } else if (o.status === 'auto_refunded') {
+            const wantNote = `[AUTO-REFUNDED: 24H Bank Credit] ` + baseNote;
+            if (t.status !== 'AUTO_REFUNDED' || t.note !== wantNote) {
+              t.status = 'AUTO_REFUNDED';
+              if (o.refund_id) t.refund_id = o.refund_id;
+              t.note = wantNote;
+              changed = true;
+            }
+          } else if (o.status === 'failed_no_water') {
+            const wantNote = `[TANK KHALI / MOTOR ERROR - Water Not Dispensed] ` + baseNote;
+            if (t.status !== 'FAILED_NO_WATER' || t.note !== wantNote) {
+              t.status = 'FAILED_NO_WATER';
+              t.note = wantNote;
+              changed = true;
+            }
+          } else if (o.status === 'cancelled_user') {
+            const wantNote = `[CANCELLED - Water Not Dispensed] ` + baseNote;
+            if (t.status !== 'CANCELLED' || t.note !== wantNote) {
+              t.status = 'CANCELLED';
+              t.note = wantNote;
+              changed = true;
+            }
+          } else if (o.status === 'expired') {
+            const wantNote = `[EXPIRED - Water Not Dispensed] ` + baseNote;
+            if (t.status !== 'EXPIRED' || t.note !== wantNote) {
+              t.status = 'EXPIRED';
+              t.note = wantNote;
+              changed = true;
+            }
+          }
+        }
+      }
+
+      cleanedTxns.push(t);
+    }
+
+    if (cleanedTxns.length !== db.transactions.length) changed = true;
+    db.transactions = cleanedTxns;
+  }
+
+  return changed;
+}
+
 async function refreshFromCloudIfNeeded(force = false) {
   if (!pgPool) return;
   const now = Date.now();
@@ -291,9 +471,15 @@ async function refreshFromCloudIfNeeded(force = false) {
     if (qRes && qRes.rows && qRes.rows.length > 0 && qRes.rows[0].data) {
       const cloudData = qRes.rows[0].data;
       if (cloudData && Array.isArray(cloudData.customers)) {
+        const cleaned = deduplicateOrdersAndTxns(cloudData);
         memoryDB = cloudData;
         lastCloudSyncTime = now;
-        try { fs.writeFileSync(DB_FILE, JSON.stringify(memoryDB, null, 2)); } catch(e){}
+        if (cleaned) {
+          saveDB(memoryDB);
+          console.log('🧹 Auto-cleaned duplicate orders/transactions on cloud sync.');
+        } else {
+          try { fs.writeFileSync(DB_FILE, JSON.stringify(memoryDB, null, 2)); } catch(e){}
+        }
       }
     }
   } catch(e) {}
@@ -390,6 +576,10 @@ async function initDatabase() {
   } else {
     console.log('📁 Using local disk storage (data/db.json).');
     memoryDB = diskDB;
+  }
+  if (memoryDB && deduplicateOrdersAndTxns(memoryDB)) {
+    saveDB(memoryDB);
+    console.log('🧹 Cleaned duplicate orders/transactions during database init.');
   }
   initRazorpayFromDB();
 }
@@ -1243,7 +1433,7 @@ async function resolveRazorpayBuyerName(payment, db) {
 
   // 2. Fallback: match phone or 10-digit VPA prefix against registered customers
   const phoneDigits = buyerPhone.replace(/\D/g, '').slice(-10);
-  const vpaPhoneMatch = vpa.match(/^(\d{10})@/);
+  const vpaPhoneMatch = vpa.match(/^(\d{10})/);
   const lookupDigits = phoneDigits || (vpaPhoneMatch ? vpaPhoneMatch[1] : '');
   if (lookupDigits && db && Array.isArray(db.customers)) {
     const cust = db.customers.find(c => c.phone && c.phone.replace(/\D/g, '').slice(-10) === lookupDigits);
@@ -1274,72 +1464,89 @@ app.post('/api/razorpay/webhook', async (req, res) => {
       console.log(`🔔 Razorpay Webhook received: ₹${amount_rs} (Pay ID: ${payment_id}, Phone: ${rawPhone}, VPA: ${rawVpa})`);
 
       if (amount_rs > 0) {
-        const db = loadDB();
-
-        // 💳 CHECK IF THIS IS A CARD WALLET RECHARGE
-        const qrEntity = req.body.payload?.qr_code?.entity || {};
-        const plinkEntity = req.body.payload?.payment_link?.entity || {};
-        const allNotes = { ...(qrEntity.notes || {}), ...(plinkEntity.notes || {}), ...(payment.notes || {}) };
-
-        if (allNotes.type === 'CARD_RECHARGE' && (allNotes.customer_id || allNotes.card_uid)) {
-          const custId = allNotes.customer_id;
-          const cardUid = (allNotes.card_uid || '').replace(/\s+/g,'').toUpperCase();
-          const c = db.customers.find(x => (custId && x.id === custId) || (cardUid && x.card_uid && x.card_uid.replace(/\s+/g,'').toUpperCase() === cardUid));
-          if (c && !db.transactions.find(t => t.payment_ref === payment_id)) {
-            const amount_paise = Math.round(amount_rs * 100);
-            db.wallets[c.id] = (db.wallets[c.id] || 0) + amount_paise;
-            db.transactions.unshift({
-              id: 'REC_' + payment_id.slice(-8),
-              customer_id: c.id,
-              customer_name: c.name,
-              card_uid: c.card_uid || 'CARD',
-              type: 'RECHARGE',
-              amount_paise: amount_paise,
-              note: `Online UPI Direct Recharge (Pay ID: ${payment_id})`,
-              payment_ref: payment_id,
-              created_at: nowIST()
-            });
-            saveDB(db);
-            console.log(`✅ Webhook: Added ₹${amount_rs} recharge to wallet of ${c.name} (${c.card_uid})`);
-          }
-          return res.json({ status: 'ok' });
+        if (processingPaymentIds.has(payment_id)) {
+          console.log(`⚠️ Duplicate Razorpay Webhook ignored (in-flight lock): ${payment_id}`);
+          return res.json({ status: 'ok', duplicate: true });
         }
 
-        if (!db.pending_orders.find(o => o.payment_id === payment_id)) {
-          const { buyerName, buyerPhone, vpa } = await resolveRazorpayBuyerName(payment, db);
-          const litres = getLitresForAmount(amount_rs, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
+        const db = loadDB();
+        if (db.pending_orders.some(o => o.payment_id === payment_id) || db.transactions.some(t => t.payment_ref === payment_id)) {
+          console.log(`⚠️ Duplicate Razorpay Webhook ignored (already recorded): ${payment_id}`);
+          return res.json({ status: 'ok', duplicate: true });
+        }
 
-          const orderId = 'RZ_' + payment_id.slice(-8);
-          db.pending_orders.push({
-            id: orderId,
-            amount_rs: amount_rs,
-            litres: litres,
-            customer_name: buyerName,
-            customer_phone: buyerPhone,
-            customer_vpa: vpa,
-            payment_id: payment_id,
-            status: 'pending',
-            created_at: nowIST(),
-            created_at_ms: Date.now()
-          });
+        processingPaymentIds.add(payment_id);
+        try {
+          // 💳 CHECK IF THIS IS A CARD WALLET RECHARGE
+          const qrEntity = req.body.payload?.qr_code?.entity || {};
+          const plinkEntity = req.body.payload?.payment_link?.entity || {};
+          const allNotes = { ...(qrEntity.notes || {}), ...(plinkEntity.notes || {}), ...(payment.notes || {}) };
 
-          const vpaNote = vpa ? ` (${vpa})` : '';
-          const phoneNote = buyerPhone ? ` (Mob: ${buyerPhone})` : '';
-          db.transactions.unshift({
-            id: orderId,
-            customer_id: 'RAZORPAY_BUYER',
-            customer_name: buyerName,
-            customer_phone: buyerPhone,
-            card_uid: 'RAZORPAY_QR',
-            type: 'DISPENSE',
-            amount_paise: Math.round(amount_rs * 100),
-            note: `Razorpay UPI: ₹${amount_rs} -> ${litres}L Water${vpaNote}${phoneNote}`,
-            payment_ref: payment_id,
-            created_at: nowIST()
-          });
+          if (allNotes.type === 'CARD_RECHARGE' && (allNotes.customer_id || allNotes.card_uid)) {
+            const custId = allNotes.customer_id;
+            const cardUid = (allNotes.card_uid || '').replace(/\s+/g,'').toUpperCase();
+            const c = db.customers.find(x => (custId && x.id === custId) || (cardUid && x.card_uid && x.card_uid.replace(/\s+/g,'').toUpperCase() === cardUid));
+            if (c && !db.transactions.find(t => t.payment_ref === payment_id)) {
+              const amount_paise = Math.round(amount_rs * 100);
+              db.wallets[c.id] = (db.wallets[c.id] || 0) + amount_paise;
+              db.transactions.unshift({
+                id: 'REC_' + payment_id.slice(-8),
+                customer_id: c.id,
+                customer_name: c.name,
+                card_uid: c.card_uid || 'CARD',
+                type: 'RECHARGE',
+                amount_paise: amount_paise,
+                note: `Online UPI Direct Recharge (Pay ID: ${payment_id})`,
+                payment_ref: payment_id,
+                created_at: nowIST()
+              });
+              saveDB(db);
+              console.log(`✅ Webhook: Added ₹${amount_rs} recharge to wallet of ${c.name} (${c.card_uid})`);
+            }
+            return res.json({ status: 'ok' });
+          }
 
-          saveDB(db);
-          console.log(`🚰 Razorpay Webhook: Enqueued ${litres}L dispense for ${buyerName} (${vpa || 'no-vpa'})!`);
+          if (!db.pending_orders.some(o => o.payment_id === payment_id) && !db.transactions.some(t => t.payment_ref === payment_id)) {
+            const { buyerName, buyerPhone, vpa } = await resolveRazorpayBuyerName(payment, db);
+            // Re-check after await just in case state synced from cloud
+            if (!db.pending_orders.some(o => o.payment_id === payment_id) && !db.transactions.some(t => t.payment_ref === payment_id)) {
+              const litres = getLitresForAmount(amount_rs, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
+
+              const orderId = 'RZ_' + payment_id.slice(-8);
+              db.pending_orders.push({
+                id: orderId,
+                amount_rs: amount_rs,
+                litres: litres,
+                customer_name: buyerName,
+                customer_phone: buyerPhone,
+                customer_vpa: vpa,
+                payment_id: payment_id,
+                status: 'pending',
+                created_at: nowIST(),
+                created_at_ms: Date.now()
+              });
+
+              const vpaNote = vpa ? ` (${vpa})` : '';
+              const phoneNote = buyerPhone ? ` (Mob: ${buyerPhone})` : '';
+              db.transactions.unshift({
+                id: orderId,
+                customer_id: 'RAZORPAY_BUYER',
+                customer_name: buyerName,
+                customer_phone: buyerPhone,
+                card_uid: 'RAZORPAY_QR',
+                type: 'DISPENSE',
+                amount_paise: Math.round(amount_rs * 100),
+                note: `Razorpay UPI: ₹${amount_rs} -> ${litres}L Water${vpaNote}${phoneNote}`,
+                payment_ref: payment_id,
+                created_at: nowIST()
+              });
+
+              saveDB(db);
+              console.log(`🚰 Razorpay Webhook: Enqueued ${litres}L dispense for ${buyerName} (${vpa || 'no-vpa'})!`);
+            }
+          }
+        } finally {
+          processingPaymentIds.delete(payment_id);
         }
       }
     }
@@ -1380,7 +1587,7 @@ app.post('/api/cashfree/webhook', (req, res) => {
     if (amount_rs > 0 && payment_id) {
       payment_id = String(payment_id);
       const db = loadDB();
-      if (!db.pending_orders.find(o => o.payment_id === payment_id)) {
+      if (!db.pending_orders.some(o => o.payment_id === payment_id) && !db.transactions.some(t => t.payment_ref === payment_id)) {
         const litres = getLitresForAmount(amount_rs, db); // Respects Admin price_tiers (e.g. ₹15 -> 20L) & 20L max cap
 
         const orderId = 'CF_' + payment_id.slice(-8);
@@ -1573,11 +1780,7 @@ function checkExpiredOrders(db) {
           triggerRazorpayRefund(o.payment_id, amtPaise, 'Water Dispenser Offline Timeout')
             .then(ref => {
               if (ref) {
-                o.status = 'auto_refunded';
-                o.refund_id = ref.id;
-                o.refunded_at = nowIST();
-                o.refund_method = 'RAZORPAY_UPI';
-                saveDB(db);
+                recordAutoRefundTransaction(db, o, ref, 'Water Dispenser Offline Timeout');
                 console.log(`✅ Order ${o.id} AUTO-REFUNDED via Razorpay (Refund ID: ${ref.id})`);
               }
             }).catch(e => console.error('Refund background error:', e.message));
@@ -1585,9 +1788,9 @@ function checkExpiredOrders(db) {
 
         // Update corresponding transaction so it clearly marks expired
         if (db.transactions) {
-          const txn = db.transactions.find(t => t.id === o.id || (o.payment_id && t.payment_ref === o.payment_id));
-          if (txn && !txn.note.includes('[EXPIRED]') && !txn.note.includes('[AUTO-REFUNDED]')) {
-            txn.note = `[EXPIRED - Water Not Dispensed] ` + txn.note;
+          const txn = db.transactions.find(t => t.type !== 'REFUND' && (t.id === o.id || (o.payment_id && t.payment_ref === o.payment_id)));
+          if (txn && !String(txn.note || '').includes('EXPIRED') && !String(txn.note || '').includes('AUTO-REFUNDED')) {
+            txn.note = `[EXPIRED - Water Not Dispensed] ` + cleanRepeatedTxnNotePrefixes(txn.note);
             txn.status = 'EXPIRED';
           }
         }
@@ -1940,19 +2143,15 @@ app.post('/api/machine/complete', (req, res) => {
         triggerRazorpayRefund(order.payment_id, amtPaise, 'User Cancelled / Button Timeout')
           .then(ref => {
             if (ref) {
-              order.status = 'auto_refunded';
-              order.refund_id = ref.id;
-              order.refunded_at = nowIST();
-              order.refund_method = 'RAZORPAY_UPI';
-              saveDB(db);
+              recordAutoRefundTransaction(db, order, ref, 'User Cancelled / Button Timeout');
               console.log(`✅ Cancelled Order ${order_id} AUTO-REFUNDED via Razorpay (Refund ID: ${ref.id})`);
             }
           }).catch(e => console.error('Cancellation refund error:', e.message));
       }
 
-      const txn = db.transactions.find(t => t.id === order_id || (order.payment_id && t.payment_ref === order.payment_id));
-      if (txn && !txn.note.includes('[CANCELLED]') && !txn.note.includes('[AUTO-REFUNDED]')) {
-        txn.note = `[CANCELLED - Water Not Dispensed] ` + txn.note;
+      const txn = db.transactions.find(t => t.type !== 'REFUND' && (t.id === order_id || (order.payment_id && t.payment_ref === order.payment_id)));
+      if (txn && !String(txn.note || '').includes('CANCELLED') && !String(txn.note || '').includes('AUTO-REFUNDED')) {
+        txn.note = `[CANCELLED - Water Not Dispensed] ` + cleanRepeatedTxnNotePrefixes(txn.note);
         txn.status = 'CANCELLED';
       }
     } else if (status === 'failed_no_water' || (actL < (order.litres * 0.5) && order.litres >= 1)) {
@@ -1968,20 +2167,16 @@ app.post('/api/machine/complete', (req, res) => {
         triggerRazorpayRefund(order.payment_id, amtPaise, 'Tank Empty / Dry-run No Flow')
           .then(ref => {
             if (ref) {
-              order.status = 'auto_refunded';
-              order.refund_id = ref.id;
-              order.refunded_at = nowIST();
-              order.refund_method = 'RAZORPAY_UPI';
-              saveDB(db);
+              recordAutoRefundTransaction(db, order, ref, 'Tank Empty / Dry-run No Flow');
               console.log(`✅ Order ${order_id} AUTO-REFUNDED via Razorpay (Refund ID: ${ref.id})`);
             }
           }).catch(e => console.error('Dry-run refund error:', e.message));
       }
 
       // Update transaction note
-      const txn = db.transactions.find(t => t.id === order_id || (order.payment_id && t.payment_ref === order.payment_id));
-      if (txn && !txn.note.includes('[TANK KHALI/NO WATER]') && !txn.note.includes('[AUTO-REFUNDED]')) {
-        txn.note = `[TANK KHALI / MOTOR ERROR - Water Not Dispensed] ` + txn.note;
+      const txn = db.transactions.find(t => t.type !== 'REFUND' && (t.id === order_id || (order.payment_id && t.payment_ref === order.payment_id)));
+      if (txn && !String(txn.note || '').includes('TANK KHALI') && !String(txn.note || '').includes('AUTO-REFUNDED')) {
+        txn.note = `[TANK KHALI / MOTOR ERROR - Water Not Dispensed] ` + cleanRepeatedTxnNotePrefixes(txn.note);
         txn.status = 'FAILED_NO_WATER';
       }
     } else {
@@ -2338,11 +2533,19 @@ function parseISTDateKey(dateStr) {
 
 function getFailedOrderRefs(db) {
   const refs = new Set();
+  const completedPayIds = new Set();
+  const completedIds = new Set();
+  for (const o of (db.pending_orders || [])) {
+    if (o.status === 'completed') {
+      if (o.payment_id) completedPayIds.add(o.payment_id);
+      if (o.id) completedIds.add(o.id);
+    }
+  }
   const failedStatuses = new Set(['expired', 'auto_refunded', 'refunded_cash', 'failed_no_water', 'cancelled_user', 'dismissed']);
   for (const o of (db.pending_orders || [])) {
     if (failedStatuses.has(o.status)) {
-      if (o.id) refs.add(o.id);
-      if (o.payment_id) refs.add(o.payment_id);
+      if (o.id && !completedIds.has(o.id) && !(o.payment_id && completedPayIds.has(o.payment_id))) refs.add(o.id);
+      if (o.payment_id && !completedPayIds.has(o.payment_id)) refs.add(o.payment_id);
     }
   }
   return refs;
@@ -2380,6 +2583,7 @@ function computeHisabSummary(txns, failedOrderRefs) {
   let onlineWaterPaise = 0, onlineWaterCount = 0;
   let refundedPaise = 0, refundedCount = 0;
   let cashbackPaise = 0, cashbackCount = 0;
+  const countedRefundKeys = new Set();
 
   for (const t of txns) {
     const amt = Math.abs(Number(t.amount_paise || 0));
@@ -2394,8 +2598,22 @@ function computeHisabSummary(txns, failedOrderRefs) {
       onlineWaterPaise += amt;
       onlineWaterCount++;
     } else if (kind === 'REFUND') {
-      // Avoid double counting if both original order txn and explicit REF_ txn exist
-      if (t.type === 'REFUND' || !t.note?.includes('Cash Refund:')) {
+      // Avoid double counting when both an order txn (RZ_...) and a REF_/RFND_ txn exist
+      const keys = [];
+      if (t.order_id) keys.push(`ORD:${t.order_id}`);
+      if (t.refund_id) keys.push(`RFD:${t.refund_id}`);
+      if (t.type === 'REFUND' && t.payment_ref) {
+        if (String(t.payment_ref).startsWith('rfnd_')) keys.push(`RFD:${t.payment_ref}`);
+        else keys.push(`ORD:${t.payment_ref}`);
+      } else if (t.type === 'DISPENSE') {
+        if (t.id) keys.push(`ORD:${t.id}`);
+        if (t.payment_ref) keys.push(`PAY:${t.payment_ref}`);
+      }
+      if (keys.length === 0) keys.push(`TXN:${t.id || Math.random()}`);
+
+      const alreadyCounted = keys.some(k => countedRefundKeys.has(k));
+      if (!alreadyCounted) {
+        keys.forEach(k => countedRefundKeys.add(k));
         refundedPaise += amt;
         refundedCount++;
       }
