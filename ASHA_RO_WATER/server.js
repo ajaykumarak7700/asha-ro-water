@@ -8,6 +8,8 @@ const express = require('express');
 const cors    = require('cors');
 const path    = require('path');
 const fs      = require('fs');
+const dns     = require('dns');
+dns.setDefaultResultOrder('ipv4first');
 const https   = require('https');
 const crypto  = require('crypto');
 const QRCode  = require('qrcode');
@@ -90,16 +92,17 @@ let activePgError = null;
 async function tryConnectPg(connStr, description) {
   if (!Pool || !connStr) return null;
   try {
-    const isLocal = connStr.includes('localhost') || connStr.includes('127.0.0.1');
+    const cleanStr = String(connStr).replace(/([?&])channel_binding=[^&]*&?/gi, '$1').replace(/[?&]$/, '');
+    const isLocal = cleanStr.includes('localhost') || cleanStr.includes('127.0.0.1');
     const p = new Pool({
-      connectionString: connStr,
+      connectionString: cleanStr,
       ssl: isLocal ? false : { rejectUnauthorized: false },
-      connectionTimeoutMillis: 4000,
-      idleTimeoutMillis: 10000
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 15000
     });
-    // Test with a quick 3s race query
+    // Allow up to 10s for serverless PostgreSQL cold start (auto-suspend wakeup)
     const q = p.query('SELECT 1');
-    const to = new Promise((_, rej) => setTimeout(() => rej(new Error('Connect timeout (3.5s)')), 3500));
+    const to = new Promise((_, rej) => setTimeout(() => rej(new Error('Connect timeout (10s)')), 10000));
     await Promise.race([q, to]);
     console.log(`🐘 PostgreSQL connected successfully (${description})!`);
     return p;
@@ -112,9 +115,11 @@ async function tryConnectPg(connStr, description) {
 
 async function establishDatabaseConnection() {
   if (!Pool) return null;
-  const NEON_DEFAULT_URL = 'postgresql://neondb_owner:npg_L4Fhi8CdQnYo@ep-morning-glitter-bibjfdx1-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require';
-  const rawUrl = process.env.DATABASE_URL || NEON_DEFAULT_URL;
-  if (!rawUrl) return null;
+  const rawUrl = process.env.DATABASE_URL;
+  if (!rawUrl) {
+    console.log('ℹ️ DATABASE_URL not set; using local JSON storage.');
+    return null;
+  }
 
   // 1. Direct connection test
   let pool = await tryConnectPg(rawUrl, 'direct DATABASE_URL');
@@ -466,10 +471,9 @@ function deduplicateOrdersAndTxns(db) {
   return changed;
 }
 
+// Manual cloud sync only (background 5s polling removed to avoid exhausting free-tier DB transfer quota)
 async function refreshFromCloudIfNeeded(force = false) {
-  if (!pgPool) return;
-  const now = Date.now();
-  if (!force && now - lastCloudSyncTime < 4000) return;
+  if (!pgPool || !force) return;
   try {
     const qRes = await pgPool.query("SELECT data FROM app_state WHERE key = 'asha_ro_water_db'");
     if (qRes && qRes.rows && qRes.rows.length > 0 && qRes.rows[0].data) {
@@ -477,7 +481,7 @@ async function refreshFromCloudIfNeeded(force = false) {
       if (cloudData && Array.isArray(cloudData.customers)) {
         const cleaned = deduplicateOrdersAndTxns(cloudData);
         memoryDB = cloudData;
-        lastCloudSyncTime = now;
+        lastCloudSyncTime = Date.now();
         if (cleaned) {
           saveDB(memoryDB);
           console.log('🧹 Auto-cleaned duplicate orders/transactions on cloud sync.');
@@ -488,8 +492,6 @@ async function refreshFromCloudIfNeeded(force = false) {
     }
   } catch(e) {}
 }
-
-setInterval(() => { refreshFromCloudIfNeeded(false); }, 5000);
 
 function loadDB() {
   if (memoryDB) return memoryDB;
@@ -788,8 +790,7 @@ app.get('/api/customers/:id', (req, res) => {
 });
 
 // ── GET customer by CARD UID (ESP32 use karega) ──
-app.get('/api/card/:uid', async (req, res) => {
-  await refreshFromCloudIfNeeded(true);
+app.get('/api/card/:uid', (req, res) => {
   const db = loadDB();
   const rawParam = decodeURIComponent(req.params.uid || '');
   const searchUid = rawParam.replace(/\s+/g, '').toUpperCase();
@@ -2243,8 +2244,7 @@ app.post('/api/card-dispense-refund', (req, res) => {
 });
 
 // ── ESP32 SYNC: Machine downloads authorized cards & balances for offline security ──
-app.get('/api/machine/sync-cards', async (req, res) => {
-  await refreshFromCloudIfNeeded(true);
+app.get('/api/machine/sync-cards', (req, res) => {
   const db = loadDB();
   const cards = db.customers
     .filter(c => c.card_uid)

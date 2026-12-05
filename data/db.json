@@ -5,7 +5,7 @@
   "wallets": {
     "2172fcb0-4cbb-46f4-a8ee-d1eb5c1fe851": 0,
     "61c91d8d-95e5-4c1a-9c42-3bca39452696": 0,
-    "6d0324fb-094c-463a-80ba-87753ee08adc": 3600
+    "6d0324fb-094c-463a-80ba-87753ee08adc": 20600
   },
   "settings": {
     "auto_mode": true,
@@ -29,7 +29,7 @@
     "pulses_per_litre": 415,
     "flow_stall_seconds": 6,
     "default_card_litres": 1,
-    "tank_current_litres": 356.5,
+    "tank_current_litres": 814.3,
     "wait_button_seconds": 30,
     "order_expiry_seconds": 45,
     "tank_alert_threshold": 100,
@@ -66,11 +66,57 @@
       "address": "BANWARIYA",
       "card_uid": "9E 52 FD 03",
       "created_at": "23/9/2026, 3:31:39 pm",
+      "allow_offline": true,
       "razorpay_qr_id": "qr_U4373bA7s0QeVr",
       "razorpay_qr_image": "https://rzp.io/rzp/4KV2rlQ0"
     }
   ],
   "transactions": [
+    {
+      "id": "RZ_nyXE78gV",
+      "note": "Razorpay UPI: ₹15 -> 20L Water (6204859439@axl)",
+      "type": "DISPENSE",
+      "card_uid": "RAZORPAY_QR",
+      "created_at": "5/12/2026, 1:22:12 pm",
+      "customer_id": "RAZORPAY_BUYER",
+      "payment_ref": "pay_U8I0PfnyXE78gV",
+      "amount_paise": 1500,
+      "customer_name": "6204859439@axl",
+      "customer_phone": ""
+    },
+    {
+      "id": "89234d0e-3ce9-432d-b209-baeed3325dd2",
+      "note": "Admin Recharge",
+      "type": "RECHARGE",
+      "card_uid": "9E 52 FD 03",
+      "created_at": "29/11/2026, 6:57:41 pm",
+      "customer_id": "6d0324fb-094c-463a-80ba-87753ee08adc",
+      "payment_ref": null,
+      "amount_paise": 20000,
+      "customer_name": "AJAY KUSHWAHA"
+    },
+    {
+      "id": "DSP_44E753C5",
+      "note": "20 Liter Dispensed (+₹1 Cashback Earned)",
+      "type": "DISPENSE",
+      "card_uid": "9E 52 FD 03",
+      "created_at": "29/11/2026, 5:49:16 pm",
+      "customer_id": "6d0324fb-094c-463a-80ba-87753ee08adc",
+      "payment_ref": "DSP_44E753C5",
+      "amount_paise": 1500,
+      "customer_name": "AJAY KUSHWAHA"
+    },
+    {
+      "id": "DSP_1811E20F",
+      "note": "20 Liter Dispensed (+₹1 Cashback Earned)",
+      "type": "DISPENSE",
+      "card_uid": "9E 52 FD 03",
+      "created_at": "29/11/2026, 5:49:04 pm",
+      "customer_id": "6d0324fb-094c-463a-80ba-87753ee08adc",
+      "payment_ref": "DSP_1811E20F",
+      "amount_paise": 1500,
+      "customer_name": "AJAY KUSHWAHA"
+    },
     {
       "id": "RZ_aBZF31iM",
       "note": "Razorpay UPI: ₹5 -> 5L Water",
@@ -306,16 +352,17 @@
     },
     {
       "id": "RZ_3RrgglxX",
-      "note": "[TANK KHALI / MOTOR ERROR - Water Not Dispensed] Razorpay UPI: ₹1 -> 1L Water",
+      "note": "[AUTO-REFUNDED: 24H Bank Credit] Razorpay UPI: ₹1 -> 1L Water",
       "type": "DISPENSE",
-      "status": "FAILED_NO_WATER",
+      "status": "AUTO_REFUNDED",
       "card_uid": "RAZORPAY_QR",
       "created_at": "28/11/2026, 4:50:11 pm",
       "customer_id": "RAZORPAY_BUYER",
       "payment_ref": "pay_U5ZoIj3RrgglxX",
       "amount_paise": 100,
       "customer_name": "Razorpay User",
-      "customer_phone": ""
+      "customer_phone": "",
+      "refund_id": "rfnd_U5ZodeixdnLLpV"
     },
     {
       "id": "DSP_E0C7659D",
@@ -374,55 +421,59 @@
     },
     {
       "id": "RZ_L17Q1RA5",
-      "note": "[TANK KHALI / MOTOR ERROR - Water Not Dispensed] Razorpay UPI: ₹1 -> 1L Water",
+      "note": "[AUTO-REFUNDED: 24H Bank Credit] Razorpay UPI: ₹1 -> 1L Water",
       "type": "DISPENSE",
-      "status": "FAILED_NO_WATER",
+      "status": "AUTO_REFUNDED",
       "card_uid": "RAZORPAY_QR",
       "created_at": "28/11/2026, 4:41:21 pm",
       "customer_id": "RAZORPAY_BUYER",
       "payment_ref": "pay_U5Zey3L17Q1RA5",
       "amount_paise": 100,
       "customer_name": "Razorpay User",
-      "customer_phone": ""
+      "customer_phone": "",
+      "refund_id": "rfnd_U5ZfHhaNkReRCb"
     },
     {
       "id": "RZ_8d7ipZk4",
-      "note": "[TANK KHALI / MOTOR ERROR - Water Not Dispensed] Razorpay UPI: ₹20 -> 20L Water",
+      "note": "[AUTO-REFUNDED: 24H Bank Credit] Razorpay UPI: ₹20 -> 20L Water",
       "type": "DISPENSE",
-      "status": "FAILED_NO_WATER",
+      "status": "AUTO_REFUNDED",
       "card_uid": "RAZORPAY_QR",
       "created_at": "28/11/2026, 4:39:46 pm",
       "customer_id": "RAZORPAY_BUYER",
       "payment_ref": "pay_U5ZdII8d7ipZk4",
       "amount_paise": 2000,
       "customer_name": "Razorpay User",
-      "customer_phone": ""
+      "customer_phone": "",
+      "refund_id": "rfnd_U5ZdcB1FNbx2rq"
     },
     {
       "id": "RZ_fJeyhbHc",
-      "note": "[TANK KHALI / MOTOR ERROR - Water Not Dispensed] Razorpay UPI: ₹5 -> 5L Water",
+      "note": "[AUTO-REFUNDED: 24H Bank Credit] Razorpay UPI: ₹5 -> 5L Water",
       "type": "DISPENSE",
-      "status": "FAILED_NO_WATER",
+      "status": "AUTO_REFUNDED",
       "card_uid": "RAZORPAY_QR",
       "created_at": "28/11/2026, 4:35:26 pm",
       "customer_id": "RAZORPAY_BUYER",
       "payment_ref": "pay_U5ZYhcfJeyhbHc",
       "amount_paise": 500,
       "customer_name": "Razorpay User",
-      "customer_phone": ""
+      "customer_phone": "",
+      "refund_id": "rfnd_U5ZZ1ZDwA6X6PR"
     },
     {
       "id": "RZ_HJ9M07CZ",
-      "note": "[TANK KHALI / MOTOR ERROR - Water Not Dispensed] Razorpay UPI: ₹20 -> 20L Water",
+      "note": "[AUTO-REFUNDED: 24H Bank Credit] Razorpay UPI: ₹20 -> 20L Water",
       "type": "DISPENSE",
-      "status": "FAILED_NO_WATER",
+      "status": "AUTO_REFUNDED",
       "card_uid": "RAZORPAY_QR",
       "created_at": "28/11/2026, 4:34:39 pm",
       "customer_id": "RAZORPAY_BUYER",
       "payment_ref": "pay_U5ZXtSHJ9M07CZ",
       "amount_paise": 2000,
       "customer_name": "Razorpay User",
-      "customer_phone": ""
+      "customer_phone": "",
+      "refund_id": "rfnd_U5ZYDk6dPSSJGs"
     },
     {
       "id": "RZ_2urjQicQ",
@@ -630,16 +681,17 @@
     },
     {
       "id": "RZ_52nekwhk",
-      "note": "[CANCELLED - Water Not Dispensed] Razorpay UPI: ₹1 -> 1L Water",
+      "note": "[AUTO-REFUNDED: 24H Bank Credit] Razorpay UPI: ₹1 -> 1L Water",
       "type": "DISPENSE",
-      "status": "CANCELLED",
+      "status": "AUTO_REFUNDED",
       "card_uid": "RAZORPAY_QR",
       "created_at": "27/11/2026, 5:35:38 pm",
       "customer_id": "RAZORPAY_BUYER",
       "payment_ref": "pay_U5C3Bf52nekwhk",
       "amount_paise": 100,
       "customer_name": "Razorpay User",
-      "customer_phone": ""
+      "customer_phone": "",
+      "refund_id": "rfnd_U5C3rK9YEvm2pn"
     },
     {
       "id": "RZ_PBh2fIw7",
@@ -1416,9 +1468,24 @@
       "customer_name": "Razorpay User",
       "customer_phone": "",
       "actual_dispensed_litres": 6.749398
+    },
+    {
+      "id": "RZ_nyXE78gV",
+      "litres": 20,
+      "status": "completed",
+      "amount_rs": 15,
+      "created_at": "5/12/2026, 1:22:12 pm",
+      "payment_id": "pay_U8I0PfnyXE78gV",
+      "started_at": "5/12/2026, 1:22:13 pm",
+      "completed_at": "5/12/2026, 1:23:24 pm",
+      "customer_vpa": "6204859439@axl",
+      "created_at_ms": 1796457132045,
+      "customer_name": "6204859439@axl",
+      "customer_phone": "",
+      "actual_dispensed_litres": 20.05333
     }
   ],
   "cashback_wallets": {
-    "6d0324fb-094c-463a-80ba-87753ee08adc": 2600
+    "6d0324fb-094c-463a-80ba-87753ee08adc": 2800
   }
 }
