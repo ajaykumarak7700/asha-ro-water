@@ -1561,25 +1561,25 @@ async function loadDashboard(){
   const td = d.today || {};
   const mo = d.month || {};
   document.getElementById('statsGrid').innerHTML = `
-    <div class="stat" style="border-left:4px solid #16a34a">
-      <div class="icon">💳</div>
-      <div class="val" style="color:#15803d">₹${td.card_recharge_rs || d.today_recharge_rs}</div>
-      <div class="lbl">Aaj Card Recharge (${td.card_recharge_count || 0})</div>
+    <div class="stat" style="border-left:4px solid #7c3aed">
+      <div class="icon">📱</div>
+      <div class="val" style="color:#6d28d9">₹${td.online_water_rs || '0.00'}</div>
+      <div class="lbl">Aaj Online QR Paani (${td.online_water_count || 0})</div>
     </div>
     <div class="stat" style="border-left:4px solid #0284c7">
       <div class="icon">🪪</div>
       <div class="val" style="color:#0369a1">₹${td.card_water_rs || '0.00'}</div>
       <div class="lbl">Aaj Card Se Paani (${td.card_water_count || 0})</div>
     </div>
-    <div class="stat" style="border-left:4px solid #7c3aed">
-      <div class="icon">📱</div>
-      <div class="val" style="color:#6d28d9">₹${td.online_water_rs || '0.00'}</div>
-      <div class="lbl">Aaj Online QR Paani (${td.online_water_count || 0})</div>
-    </div>
     <div class="stat" style="border-left:4px solid #0ea5e9">
       <div class="icon">💧</div>
       <div class="val">₹${td.total_water_rs || d.today_dispense_rs}</div>
       <div class="lbl">Aaj Total Paani Sales</div>
+    </div>
+    <div class="stat" style="border-left:4px solid #16a34a">
+      <div class="icon">💳</div>
+      <div class="val" style="color:#15803d">₹${td.card_recharge_rs || d.today_recharge_rs}</div>
+      <div class="lbl">Aaj Card Recharge (${td.card_recharge_count || 0})</div>
     </div>
     <div class="stat">
       <div class="icon">💰</div>
