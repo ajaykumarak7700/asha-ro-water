@@ -499,6 +499,113 @@ function loadDB() {
   return memoryDB;
 }
 
+let lastSheetSyncTimer = null;
+let lastSheetSyncResult = { ok: null, time_ist: '', message: 'Not configured' };
+
+function getGoogleSheetWebhookUrl(db) {
+  return (process.env.GOOGLE_SHEET_WEBHOOK_URL || (db && db.settings && db.settings.google_sheet_webhook_url) || '').trim();
+}
+
+function getCategoryLabelHindi(cat) {
+  switch (cat) {
+    case 'ONLINE_WATER': return 'ऑनलाइन QR पानी';
+    case 'CARD_WATER': return 'कार्ड पानी';
+    case 'CARD_RECHARGE': return 'कार्ड रिचार्ज';
+    case 'REFUND': return 'रिफंड / कैंसल';
+    case 'CASHBACK': return 'कैशबैक क्लेम';
+    default: return cat || 'अन्य';
+  }
+}
+
+function buildGoogleSheetPayload(db) {
+  const failedOrderRefs = getFailedOrderRefs(db);
+  const allTxns = db.transactions || [];
+  const daily_history = buildDailyHistory(allTxns, failedOrderRefs);
+
+  const transactions = allTxns.slice(0, 1000).map(t => {
+    const cat = classifyTxn(t, failedOrderRefs);
+    return {
+      id: t.id || '',
+      date_ist: parseISTDateKey(t.created_at) || '',
+      created_at: t.created_at || '',
+      customer_name: t.customer_name || '',
+      customer_phone: t.customer_phone || '',
+      card_uid: t.card_uid || '',
+      type: t.type || '',
+      hisab_category: cat,
+      category_label: getCategoryLabelHindi(cat),
+      amount_rs: ((t.amount_paise || 0) / 100).toFixed(2),
+      note: t.note || ''
+    };
+  });
+
+  const customers = (db.customers || []).map(c => ({
+    id: c.id || '',
+    name: c.name || '',
+    phone: c.phone || '',
+    card_uid: c.card_uid || '',
+    balance_rs: (((db.wallets && db.wallets[c.id]) || 0) / 100).toFixed(2),
+    cashback_rs: (((db.cashback_wallets && db.cashback_wallets[c.id]) || 0) / 100).toFixed(2),
+    status: c.status || 'active',
+    created_at: c.created_at || ''
+  }));
+
+  return {
+    synced_at_ist: nowIST(),
+    tank: {
+      current_litres: parseFloat(db.settings?.tank_current_litres !== undefined ? db.settings.tank_current_litres : 1000),
+      capacity_litres: parseFloat(db.settings?.tank_capacity_litres || 1000),
+      price_per_litre_rs: ((db.price?.paise_per_litre || 100) / 100).toFixed(2)
+    },
+    daily_history,
+    transactions,
+    customers,
+    raw_db_json: JSON.stringify(db)
+  };
+}
+
+async function pushToGoogleSheetNow(db, overrideUrl) {
+  const webhookUrl = (overrideUrl || getGoogleSheetWebhookUrl(db)).trim();
+  if (!webhookUrl || !webhookUrl.startsWith('https://')) {
+    lastSheetSyncResult = { ok: false, time_ist: nowIST(), message: 'Webhook URL set nahi hai' };
+    return { success: false, message: 'Google Sheet Web App URL set nahi hai.' };
+  }
+  try {
+    const payload = buildGoogleSheetPayload(db);
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'follow'
+    });
+    const text = await resp.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch(e) {}
+    if (resp.ok && (!parsed || parsed.success !== false)) {
+      lastSheetSyncResult = { ok: true, time_ist: payload.synced_at_ist, message: 'Synced to Google Sheet' };
+      console.log(`📊 Live Google Sheet synced (${payload.transactions.length} txns, ${payload.customers.length} customers)`);
+      return { success: true, message: '✅ Google Sheet लाइव सिंक सफल!', synced_at: payload.synced_at_ist, txns: payload.transactions.length };
+    }
+    const errMsg = (parsed && parsed.message) ? parsed.message : `HTTP ${resp.status}`;
+    lastSheetSyncResult = { ok: false, time_ist: nowIST(), message: errMsg };
+    console.warn('⚠️ Google Sheet sync warning:', errMsg);
+    return { success: false, message: `Google Sheet error: ${errMsg}` };
+  } catch (err) {
+    lastSheetSyncResult = { ok: false, time_ist: nowIST(), message: err.message };
+    console.warn('⚠️ Google Sheet sync error:', err.message);
+    return { success: false, message: `Sync error: ${err.message}` };
+  }
+}
+
+function scheduleGoogleSheetSync(db) {
+  if (!getGoogleSheetWebhookUrl(db)) return;
+  if (lastSheetSyncTimer) clearTimeout(lastSheetSyncTimer);
+  lastSheetSyncTimer = setTimeout(() => {
+    lastSheetSyncTimer = null;
+    pushToGoogleSheetNow(loadDB()).catch(() => {});
+  }, 2500);
+}
+
 function saveDB(db) {
   memoryDB = db;
   // 1. Save to local disk cache
@@ -515,11 +622,13 @@ function saveDB(db) {
        ON CONFLICT (key) DO UPDATE SET data = $2::jsonb, updated_at = NOW()`,
       ['asha_ro_water_db', jsonStr]
     ).then(() => {
-      console.log(`💾 Successfully saved state to Supabase Cloud! (${db.customers ? db.customers.length : 0} customers)`);
+      console.log(`💾 Successfully saved state to PostgreSQL Cloud! (${db.customers ? db.customers.length : 0} customers)`);
     }).catch(err => {
       console.error('❌ PostgreSQL Cloud save error:', err.message);
     });
   }
+  // 3. Push live snapshot asynchronously to Google Sheet (if configured)
+  scheduleGoogleSheetSync(db);
 }
 
 async function initDatabase() {
@@ -769,6 +878,23 @@ app.post('/api/admin/import-db', (req, res) => {
     message: `✅ डेटाबेस सफलतापूर्वक रिस्टोर हो गया! (${importData.customers.length} ग्राहक)`,
     customers_count: importData.customers.length
   });
+});
+
+// ── Admin Trigger Immediate Google Sheet Live Sync ──
+app.post('/api/admin/sync-google-sheet', async (req, res) => {
+  if (!verifyAdmin(req)) {
+    return res.status(403).json({ success: false, message: '❌ Unauthorized! एडमिन पासवर्ड से लॉगिन करें।' });
+  }
+  const db = loadDB();
+  const { webhook_url } = req.body || {};
+  if (webhook_url !== undefined) {
+    const cleanUrl = String(webhook_url || '').trim();
+    if (!db.settings) db.settings = {};
+    db.settings.google_sheet_webhook_url = cleanUrl;
+    saveDB(db);
+  }
+  const result = await pushToGoogleSheetNow(db, webhook_url);
+  return res.status(result.success ? 200 : 400).json(result);
 });
 
 // ── GET all customers ──
@@ -2371,7 +2497,10 @@ app.get('/api/settings', (req, res) => {
     tank_alert_threshold: parseFloat(db.settings.tank_alert_threshold || 100),
     price_tiers: getPriceTiers(db),
     razorpay_key_id: db.settings.razorpay_key_id || RAZORPAY_KEY_ID,
-    razorpay_key_secret: db.settings.razorpay_key_secret ? '••••••••••••••••' : '••••••••••••••••'
+    razorpay_key_secret: db.settings.razorpay_key_secret ? '••••••••••••••••' : '••••••••••••••••',
+    google_sheet_webhook_url: db.settings.google_sheet_webhook_url || '',
+    google_sheet_env_set: !!process.env.GOOGLE_SHEET_WEBHOOK_URL,
+    google_sheet_status: lastSheetSyncResult
   });
 });
 
@@ -2394,7 +2523,8 @@ app.post('/api/settings', (req, res) => {
     tank_current_litres,
     tank_alert_threshold,
     razorpay_key_id,
-    razorpay_key_secret
+    razorpay_key_secret,
+    google_sheet_webhook_url
   } = req.body;
 
   if (!verifyAdmin(req)) {
@@ -2485,6 +2615,9 @@ app.post('/api/settings', (req, res) => {
   if (razorpay_key_secret && razorpay_key_secret.trim() && !razorpay_key_secret.includes('•')) {
     db.settings.razorpay_key_secret = razorpay_key_secret.trim();
   }
+  if (google_sheet_webhook_url !== undefined) {
+    db.settings.google_sheet_webhook_url = String(google_sheet_webhook_url || '').trim();
+  }
 
   saveDB(db);
   initRazorpayFromDB();
@@ -2509,7 +2642,8 @@ app.post('/api/settings', (req, res) => {
     auto_mode: db.settings.auto_mode || false,
     auto_litres: db.settings.auto_litres || 20.0,
     auto_amount_rs: db.settings.auto_amount_rs !== undefined ? db.settings.auto_amount_rs : 15.0,
-    razorpay_key_id: db.settings.razorpay_key_id || RAZORPAY_KEY_ID
+    razorpay_key_id: db.settings.razorpay_key_id || RAZORPAY_KEY_ID,
+    google_sheet_webhook_url: db.settings.google_sheet_webhook_url || ''
   });
 });
 
@@ -2723,6 +2857,20 @@ app.get('/api/stats', (req, res) => {
   });
 });
 
+function buildDailyHistory(allTxns, failedOrderRefs) {
+  const dailyMap = new Map();
+  for (const t of (allTxns || [])) {
+    const dk = parseISTDateKey(t.created_at);
+    if (!dk) continue;
+    if (!dailyMap.has(dk)) dailyMap.set(dk, []);
+    dailyMap.get(dk).push(t);
+  }
+  return Array.from(dailyMap.entries())
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 90)
+    .map(([dk, list]) => ({ date: dk, ...computeHisabSummary(list, failedOrderRefs) }));
+}
+
 // ── GET Detailed Hisab-Kitab (Any Date, Month, Range + Daily & Monthly Register) ──
 app.get('/api/hisab', (req, res) => {
   const db = loadDB();
@@ -2749,23 +2897,17 @@ app.get('/api/hisab', (req, res) => {
     periodLabel = `${from || '...'} to ${to || '...'}`;
   }
 
-  // Group into daily & monthly registers
-  const dailyMap = new Map();
+  // Group into monthly registers + reuse shared daily builder
   const monthlyMap = new Map();
   for (const t of allTxns) {
     const dk = parseISTDateKey(t.created_at);
     if (!dk) continue;
     const mk = dk.substring(0, 7);
-    if (!dailyMap.has(dk)) dailyMap.set(dk, []);
-    dailyMap.get(dk).push(t);
     if (!monthlyMap.has(mk)) monthlyMap.set(mk, []);
     monthlyMap.get(mk).push(t);
   }
 
-  const daily_history = Array.from(dailyMap.entries())
-    .sort((a, b) => b[0].localeCompare(a[0]))
-    .slice(0, 90)
-    .map(([dk, list]) => ({ date: dk, ...computeHisabSummary(list, failedOrderRefs) }));
+  const daily_history = buildDailyHistory(allTxns, failedOrderRefs);
 
   const monthly_history = Array.from(monthlyMap.entries())
     .sort((a, b) => b[0].localeCompare(a[0]))

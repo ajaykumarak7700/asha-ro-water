@@ -34,7 +34,8 @@
     "order_expiry_seconds": 45,
     "tank_alert_threshold": 100,
     "tank_capacity_litres": 1000,
-    "multi_quantity_enabled": false
+    "multi_quantity_enabled": false,
+    "google_sheet_webhook_url": ""
   },
   "customers": [
     {

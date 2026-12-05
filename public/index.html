@@ -934,6 +934,23 @@ input:focus,select:focus{border-color:var(--blue)}
             <div id="cloudStatusCard" style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 16px;border-radius:10px;font-size:12px;color:#334155">
               <div id="cloudDbBadge"><span style="color:#16a34a;font-weight:700">🟢 Neon Cloud PostgreSQL Connected</span><br><span style="color:#64748b">Host: <b>Neon AWS Singapore</b> | Cloud Database me <b>3</b> Cards & Wallets 100% surakshit saved hain.</span></div>
             </div>
+
+            <!-- LIVE GOOGLE SHEET SYNC BOX -->
+            <div style="margin-top:14px;background:#f0fdf4;border:1px solid #bbf7d0;padding:14px 16px;border-radius:10px">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                <h4 style="font-size:13.5px;font-weight:800;color:#166534;margin:0">📊 Live Google Sheet Auto-Sync & Backup</h4>
+                <span id="googleSheetSyncBadge" style="font-size:11.5px;font-weight:700;color:#64748b">URL सेट नहीं है</span>
+              </div>
+              <div style="font-size:11.5px;color:#15803d;margin-bottom:10px">
+                हर पेमेंट, रिचार्ज या पानी निकलते ही सारा डेटा तारीख सहित आपकी Google Sheet में Live सेव होगा (Neon को दोबारा छुए बिना)।
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <input type="url" id="googleSheetUrlInput" placeholder="https://script.google.com/macros/s/.../exec" style="flex:1;min-width:220px;padding:9px 12px;border:1.5px solid #86efac;border-radius:8px;font-size:12px;background:#fff">
+                <button type="button" class="btn btn-primary btn-sm" onclick="syncGoogleSheetNow()" style="padding:9px 16px;font-size:12px;font-weight:700">
+                  📊 Save &amp; Test Live Sheet
+                </button>
+              </div>
+            </div>
           </div>
 
         </div>
@@ -2730,6 +2747,22 @@ async function loadPrice(){
 
       if(res.razorpay_key_id && document.getElementById('rzpKeyInput')) document.getElementById('rzpKeyInput').value = res.razorpay_key_id;
       if(res.razorpay_key_secret && document.getElementById('rzpSecretInput')) document.getElementById('rzpSecretInput').value = res.razorpay_key_secret;
+      if (document.getElementById('googleSheetUrlInput')) {
+        document.getElementById('googleSheetUrlInput').value = res.google_sheet_webhook_url || '';
+      }
+      const gsBadge = document.getElementById('googleSheetSyncBadge');
+      if (gsBadge) {
+        if (res.google_sheet_status && res.google_sheet_status.ok === true) {
+          gsBadge.textContent = '🟢 Live Synced: ' + (res.google_sheet_status.time_ist || '');
+          gsBadge.style.color = '#16a34a';
+        } else if (res.google_sheet_webhook_url || res.google_sheet_env_set) {
+          gsBadge.textContent = '🟡 URL Saved (' + (res.google_sheet_status?.message || 'Ready') + ')';
+          gsBadge.style.color = '#ca8a04';
+        } else {
+          gsBadge.textContent = '⚪ URL सेट नहीं है';
+          gsBadge.style.color = '#64748b';
+        }
+      }
     }
   } catch(err) {
     console.error('loadPrice error:', err);
@@ -2784,6 +2817,49 @@ async function syncFromCloudDirect() {
   }
 }
 
+async function syncGoogleSheetNow() {
+  const token = getAdminToken() || 'Ajay@6341#';
+  const url = (document.getElementById('googleSheetUrlInput')?.value || '').trim();
+  const gsBadge = document.getElementById('googleSheetSyncBadge');
+  if (!url || !url.startsWith('https://script.google.com/')) {
+    alert('❌ कृपया सही Google Apps Script Web App URL (https://script.google.com/...) डालें।');
+    return;
+  }
+  if (gsBadge) {
+    gsBadge.textContent = '⏳ Syncing...';
+    gsBadge.style.color = '#0284c7';
+  }
+  try {
+    const res = await fetch('/api/admin/sync-google-sheet', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify({ webhook_url: url, admin_pin: token })
+    }).then(r => r.json());
+    if (res && res.success) {
+      if (gsBadge) {
+        gsBadge.textContent = '🟢 Live Synced: ' + (res.synced_at || '');
+        gsBadge.style.color = '#16a34a';
+      }
+      alert('✅ ' + res.message + '\nTransactions Synced: ' + (res.txns || 0));
+    } else {
+      if (gsBadge) {
+        gsBadge.textContent = '❌ Sync Error';
+        gsBadge.style.color = '#dc2626';
+      }
+      alert('❌ ' + (res?.message || 'Google Sheet sync fail ho gaya'));
+    }
+  } catch (e) {
+    if (gsBadge) {
+      gsBadge.textContent = '❌ Error';
+      gsBadge.style.color = '#dc2626';
+    }
+    alert('❌ Error: ' + e.message);
+  }
+}
+
 async function updatePrice(){
   const adminToken = getAdminToken() || 'Ajay@6341#';
   const body = {
@@ -2810,6 +2886,7 @@ async function updatePrice(){
     auto_amount_rs: parseFloat(document.getElementById('autoAmountRsInput')?.value || 15),
     razorpay_key_id: document.getElementById('rzpKeyInput')?.value,
     razorpay_key_secret: document.getElementById('rzpSecretInput')?.value,
+    google_sheet_webhook_url: document.getElementById('googleSheetUrlInput')?.value,
     admin_pin: document.getElementById('pricePinInput')?.value || adminToken
   };
 
